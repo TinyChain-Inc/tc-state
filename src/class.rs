@@ -1,16 +1,18 @@
 //! User-defined Class and instance semantics.
-//!
+
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use async_hash::{Digest as AsyncDigest, Hash as AsyncHash, Output};
-use destream::de::FromStream;
-use destream::{de, en, EncodeMap};
+use destream::{
+    de::{self, FromStream},
+    en, IntoStream,
+};
+use futures::stream;
 use pathlink::Link;
 use tc_ir::{Id, Map, Scalar, Typed};
-use tc_value::class::NativeClass;
-use tc_value::Value;
+use tc_value::{class::NativeClass, Value};
 
 use super::{State, StateType};
 
@@ -225,95 +227,57 @@ impl ClassDef {
         decoder: &mut D,
         remaining: usize,
     ) -> Result<Self, D::Error> {
-        let mut map = decoder.open_container(de::Kind::Map, None).await?;
-        let mut identity = None;
-        let mut digest = None;
-        let mut parent = None;
-        let mut prototype = None;
-        while map.slot() != de::Slot::End {
-            let key = String::from_stream((), decoder).await?;
-            decoder.finish_child(&mut map).await?;
-            match key.as_str() {
-                "identity" if identity.is_none() => {
-                    identity = Some(String::from_stream((), decoder).await?)
-                }
-                "digest" if digest.is_none() => {
-                    digest = Some(String::from_stream((), decoder).await?)
-                }
-                "parent" if parent.is_none() => {
-                    parent = Some(String::from_stream((), decoder).await?)
-                }
-                "prototype" if prototype.is_none() => {
-                    // Keep Class decoder construction small in recursive State decoding.
-                    let Scalar::Map(values) =
-                        Box::pin(tc_ir::decode_scalar(decoder, remaining)).await?
-                    else {
-                        return Err(de::Error::custom("expected Class prototype map"));
-                    };
-
-                    prototype = Some(values);
-                }
-                _ => {
-                    return Err(de::Error::custom(format!(
-                        "unexpected or repeated Class field {key}"
-                    )))
-                }
-            }
-
-            decoder.finish_child(&mut map).await?;
+        let mut class = decoder.open_container(de::Kind::Seq, Some(2)).await?;
+        if class.slot() == de::Slot::End {
+            return Err(de::Error::invalid_length(0, 2));
         }
 
-        let extends = parent
-            .ok_or_else(|| de::Error::custom("missing Class parent"))?
-            .parse::<Link>()
-            .map_err(|error| de::Error::custom(format!("invalid Class parent: {error}")))?;
-
-        let prototype = prototype.ok_or_else(|| de::Error::custom("missing Class prototype"))?;
-
-        let identity = identity
-            .ok_or_else(|| de::Error::custom("missing identity"))?
-            .parse::<Link>()
-            .map_err(de::Error::custom)?;
-
-        let expected = decode_digest(&digest.ok_or_else(|| de::Error::custom("missing digest"))?)
-            .map_err(de::Error::custom)?;
-
-        let class = Self::new(identity, extends, prototype);
-        if class.digest != expected {
-            return Err(de::Error::custom(ClassError::DefinitionDigestMismatch));
+        let identity = Link::from_stream((), decoder).await?;
+        decoder.finish_child(&mut class).await?;
+        if class.slot() == de::Slot::End {
+            return Err(de::Error::invalid_length(1, 2));
         }
 
-        Ok(class)
+        let mut definition = decoder.open_container(de::Kind::Map, Some(1)).await?;
+        if definition.slot() == de::Slot::End {
+            return Err(de::Error::invalid_length(0, 1));
+        }
+
+        let extends = Link::from_stream((), decoder).await?;
+        decoder.finish_child(&mut definition).await?;
+
+        // Keep recursive scalar decoding out of the enclosing State polling frame.
+        let Scalar::Map(prototype) = Box::pin(tc_ir::decode_scalar(decoder, remaining)).await?
+        else {
+            return Err(de::Error::custom("expected Class prototype map"));
+        };
+
+        decoder.finish_child(&mut definition).await?;
+        if definition.slot() != de::Slot::End {
+            return Err(de::Error::custom("expected one Class superclass"));
+        }
+
+        decoder.finish_child(&mut class).await?;
+        if class.slot() != de::Slot::End {
+            return Err(de::Error::invalid_length(3, 2));
+        }
+
+        Ok(Self::new(identity, extends, prototype))
     }
 }
 
 impl<'en> en::IntoStream<'en> for ClassDef {
     fn into_stream<E: en::Encoder<'en>>(self, encoder: E) -> Result<E::Ok, E::Error> {
-        let mut map = encoder.encode_map(Some(4))?;
-        map.encode_entry("identity", self.identity)?;
-        map.encode_entry("digest", hex::encode(self.digest))?;
-        map.encode_entry("parent", self.extends)?;
-        map.encode_entry("prototype", self.prototype)?;
-        map.end()
+        let definition = en::MapStream::from(stream::iter([(self.extends, self.prototype)]));
+        (self.identity, definition).into_stream(encoder)
     }
 }
 
 impl<'en> en::ToStream<'en> for ClassDef {
     fn to_stream<E: en::Encoder<'en>>(&'en self, encoder: E) -> Result<E::Ok, E::Error> {
-        let mut map = encoder.encode_map(Some(4))?;
-        map.encode_entry("identity", &self.identity)?;
-        map.encode_entry("digest", hex::encode(self.digest))?;
-        map.encode_entry("parent", self.extends())?;
-        map.encode_entry("prototype", self.prototype())?;
-        map.end()
+        let definition = en::MapStream::from(stream::iter([(self.extends(), self.prototype())]));
+        (self.identity(), definition).into_stream(encoder)
     }
-}
-
-fn decode_digest(value: &str) -> Result<[u8; 32], String> {
-    let bytes = hex::decode(value).map_err(|err| format!("invalid Class digest: {err}"))?;
-    bytes
-        .try_into()
-        .map_err(|_| "a Class digest must contain exactly 32 bytes".to_string())
 }
 
 /// A concrete instance of a user-defined Class.

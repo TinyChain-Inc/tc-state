@@ -10,7 +10,9 @@ service, registry entry, or storage handle.
   semantic digest is derived from the parent and prototype.
 - `Object::Class` and `Object::Instance` are carried by universal `State<Txn>`
   and have symmetric codecs.
-- Decoding recomputes and validates the Class digest before exposing a value.
+- The Class wire payload is `[identity, {superclass: prototype}]`. Decoding
+  derives the digest from the definition. Instance routing checks the digest
+  against the installed Class before resolving its prototype.
 
 At an application boundary the host passes the literal key as an ordinary
 identity `Link` and the parent/prototype map to `ClassDef::from_definition`.

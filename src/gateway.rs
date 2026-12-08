@@ -24,9 +24,6 @@ pub trait Gateway: tc_collection::StorageContext + Sized + 'static {
         identity: &Link,
     ) -> impl Future<Output = tc_error::TCResult<(Arc<ClassDef>, Self)>> + Send;
 
-    /// Return the host's byte limit for one rendered string.
-    fn materialized_text_bytes(&self) -> usize;
-
     fn get(
         &self,
         target: Link,
@@ -51,4 +48,17 @@ pub trait Gateway: tc_collection::StorageContext + Sized + 'static {
         target: Link,
         key: Scalar,
     ) -> impl Future<Output = tc_error::TCResult<()>> + Send;
+}
+
+/// Trusted host capability for executing a bound operation definition.
+///
+/// The host owns scheduling, admission, deadlines, and cancellation.
+/// This capability does not independently grant permissions.
+pub trait OpExecutor: Gateway {
+    fn execute_op(
+        &self,
+        definition: tc_ir::OpDef,
+        args: State<Self>,
+        subject: Option<Arc<State<Self>>>,
+    ) -> impl Future<Output = tc_error::TCResult<State<Self>>> + Send;
 }

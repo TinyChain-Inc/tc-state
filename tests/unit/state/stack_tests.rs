@@ -3,10 +3,28 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use futures::{FutureExt, Stream, StreamExt};
-use tc_ir::Scalar;
+use bytes::Bytes;
+use destream::de;
+use futures::{stream, FutureExt, Stream, StreamExt, TryStreamExt};
+use pathlink::{path_label, PathLabel};
+use safecast::TryCastFrom;
+use tc_ir::{IntoView, Map, Scalar};
+use tc_value::{class::NativeClass, NumberType, Value, ValueType};
 
-use super::*;
+use super::{decode_json, encode_json, TestState, TestTxn};
+use crate::{ClassDef, ClassInstance, Object, State};
+
+const STACK: PathLabel = path_label(&["class", "example-devco", "stack", "1.0.0"]);
+const ROUTING_LEAF: PathLabel = path_label(&["class", "example-devco", "routing-leaf", "1.0.0"]);
+const ROUTING_WRAPPER: PathLabel =
+    path_label(&["class", "example-devco", "routing-wrapper", "1.0.0"]);
+
+const ROUTING_DIAGNOSTIC: PathLabel =
+    path_label(&["class", "example-devco", "routing-diagnostic", "1.0.0"]);
+
+const CHILD: PathLabel = path_label(&["class", "example-devco", "child", "1.0.0"]);
+const UNRESOLVED: PathLabel = path_label(&["class", "example-devco", "unresolved", "1.0.0"]);
+const DEPTH: PathLabel = path_label(&["class", "example-devco", "depth", "1.0.0"]);
 
 fn wire(depth: usize, map: bool, binary: bool) -> Vec<u8> {
     let mut bytes = Vec::new();
@@ -48,8 +66,6 @@ fn assert_depth(state: &TestState, depth: usize, map: bool) {
 
 #[tokio::test]
 async fn typed_states_take_precedence_and_invocations_delegate_to_ir() {
-    use tc_value::class::NativeClass;
-
     let (_root, txn) = TestTxn::new();
     let invalid = include_bytes!("../../../../tc-ir/fixtures/lexical/invalid-shadow.json");
     assert!(destream_json::decode::<_, TestState>(
@@ -83,7 +99,7 @@ async fn typed_states_take_precedence_and_invocations_delegate_to_ir() {
 
     let wire = destream_json::encode(&get).unwrap();
     let state: TestState = destream_json::try_decode(txn.clone(), wire).await.unwrap();
-    assert!(matches!(state, State::Ref(value) if *value == tc_ir::TCRef::Op(get)));
+    assert!(matches!(state, State::Scalar(Scalar::Ref(value)) if *value == tc_ir::TCRef::Op(get)));
 
     let tuple_wire = format!(r#"{{"{}":[]}}"#, tc_ir::SCALAR_TUPLE);
     let tuple: TestState = decode_json(txn.clone(), tuple_wire.into_bytes())
@@ -112,8 +128,6 @@ async fn typed_states_take_precedence_and_invocations_delegate_to_ir() {
 
 #[tokio::test]
 async fn state_maps_and_tagged_records_reject_ambiguous_entries() {
-    use tc_value::class::NativeClass;
-
     let (_root, txn) = TestTxn::new();
     let tuple = crate::StateType::Tuple.path();
     let string = tc_value::ValueType::String.path();
@@ -412,11 +426,7 @@ async fn deep_state_failure_cancellation_and_stream_drop_release_ownership() {
 async fn mixed_object_ownership_and_control_flow_at_supported_depth() {
     tokio::spawn(async {
         let (_root, txn) = TestTxn::new();
-        let class = ClassDef::new(
-            "/class/example-devco/stack/1.0.0".parse().unwrap(),
-            tc_ir::SCALAR_TUPLE.into(),
-            Map::new(),
-        );
+        let class = ClassDef::new(STACK.into(), tc_ir::SCALAR_TUPLE.into(), Map::new());
 
         for binary in [false, true] {
             for depth in [
@@ -611,7 +621,7 @@ async fn deep_object_routes_preserve_all_verbs_and_terminal_observations() {
         ];
 
         let leaf = ClassDef::new(
-            "/class/example-devco/routing-leaf/1.0.0".parse().unwrap(),
+            ROUTING_LEAF.into(),
             tc_ir::SCALAR_TUPLE.into(),
             operations
                 .iter()
@@ -620,9 +630,7 @@ async fn deep_object_routes_preserve_all_verbs_and_terminal_observations() {
         );
 
         let wrapper = ClassDef::new(
-            "/class/example-devco/routing-wrapper/1.0.0"
-                .parse()
-                .unwrap(),
+            ROUTING_WRAPPER.into(),
             tc_ir::SCALAR_TUPLE.into(),
             Map::new(),
         );
@@ -760,9 +768,7 @@ async fn iterative_object_routes_preserve_delegated_diagnostic_paths() {
 
     let map = State::Map(Map::from_iter([("a".parse().unwrap(), nested)]));
     let class = ClassDef::new(
-        "/class/example-devco/routing-diagnostic/1.0.0"
-            .parse()
-            .unwrap(),
+        ROUTING_DIAGNOSTIC.into(),
         tc_ir::SCALAR_TUPLE.into(),
         Map::new(),
     );
@@ -807,11 +813,7 @@ async fn iterative_object_routes_preserve_delegated_diagnostic_paths() {
     }
 
     // Instance-owned values remain accessible without an installed prototype.
-    let inherited = ClassDef::new(
-        "/class/example-devco/child/1.0.0".parse().unwrap(),
-        "/class/example-devco/unresolved/1.0.0".parse().unwrap(),
-        Map::new(),
-    );
+    let inherited = ClassDef::new(CHILD.into(), UNRESOLVED.into(), Map::new());
 
     let marker: Arc<[u8]> = vec![2_u8; 16].into();
     let state = State::from(Object::Instance(ClassInstance::new(
@@ -847,7 +849,8 @@ async fn nested_state_codec_delegation_preserves_remaining_depth() {
                 (
                     tc_ir::MAX_SCALAR_DEPTH / 2,
                     format!(
-                        "{{\"/state/scalar/value/tuple\":{}}}",
+                        "{{\"{}\":{}}}",
+                        ValueType::Tuple.path(),
                         String::from_utf8(wire(tc_ir::MAX_SCALAR_DEPTH / 2, false, false)).unwrap()
                     ),
                     true,
@@ -855,19 +858,20 @@ async fn nested_state_codec_delegation_preserves_remaining_depth() {
                 (
                     tc_ir::MAX_SCALAR_DEPTH / 2 + 1,
                     format!(
-                        "{{\"/state/scalar/value/tuple\":{}}}",
+                        "{{\"{}\":{}}}",
+                        ValueType::Tuple.path(),
                         String::from_utf8(wire(tc_ir::MAX_SCALAR_DEPTH / 2, false, false)).unwrap()
                     ),
                     false,
                 ),
                 (
                     tc_ir::MAX_SCALAR_DEPTH - 2,
-                    "{\"/state/scalar/op/post\":[[\"result\",null]]}".to_owned(),
+                    format!(r#"{{"{}":[["result",null]]}}"#, tc_ir::OPDEF_POST),
                     true,
                 ),
                 (
                     tc_ir::MAX_SCALAR_DEPTH - 1,
-                    "{\"/state/scalar/op/post\":[[\"result\",null]]}".to_owned(),
+                    format!(r#"{{"{}":[["result",null]]}}"#, tc_ir::OPDEF_POST),
                     false,
                 ),
             ] {
@@ -905,7 +909,7 @@ async fn nested_state_codec_delegation_preserves_remaining_depth() {
             }
 
             let class = ClassDef::new(
-                "/class/example-devco/depth/1.0.0".parse().unwrap(),
+                DEPTH.into(),
                 tc_ir::SCALAR_TUPLE.into(),
                 Map::from_iter([("payload".parse().unwrap(), literal)]),
             );

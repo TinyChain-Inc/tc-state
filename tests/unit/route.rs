@@ -1,17 +1,13 @@
-use pathlink::Link;
+use pathlink::{path_label, Link, PathLabel};
 use safecast::TryCastFrom;
-use tc_ir::{Public, Route};
+use tc_ir::{Map, OpDef, Public, Route, Scalar};
 use tc_value::Value;
 
-use super::*;
+use super::route_scalar;
 use crate::state::tests::TestTxn;
-use crate::Gateway;
+use crate::{ClassDef, ClassInstance, Gateway, Object, OpExecutor, State};
 
 impl Gateway for TestTxn {
-    fn materialized_text_bytes(&self) -> usize {
-        1024
-    }
-
     fn check_write(&self) -> tc_error::TCResult<()> {
         Ok(())
     }
@@ -60,7 +56,7 @@ impl OpExecutor for TestTxn {
         _args: State<Self>,
         _subject: Option<std::sync::Arc<State<Self>>>,
     ) -> tc_error::TCResult<State<Self>> {
-        Ok(State::Op(definition))
+        Ok(State::Scalar(Scalar::Op(definition)))
     }
 }
 
@@ -68,8 +64,9 @@ impl OpExecutor for TestTxn {
 async fn scalar_attributes_construct_subjects_only_for_methods() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use safecast::TryCastFrom;
     use tc_ir::{IdRef, OpRef, Subject, TCRef};
+
+    const MISSING: PathLabel = path_label(&["lib", "test", "missing", "1.0.0"]);
 
     let (_root, txn) = TestTxn::new();
     let literal = Scalar::from(TCRef::Id(IdRef::new("literal".parse().unwrap())));
@@ -84,7 +81,7 @@ async fn scalar_attributes_construct_subjects_only_for_methods() {
     }
 
     let reference = Scalar::from(TCRef::Op(OpRef::Get((
-        Subject::Link("/lib/test/missing/1.0.0".parse().unwrap()),
+        Subject::Link(MISSING.into()),
         Scalar::default(),
     ))));
 
@@ -230,6 +227,7 @@ async fn static_routes_native_number_operations() {
         ("l".parse().unwrap(), State::from(3_u64)),
         ("r".parse().unwrap(), State::from(2_u64)),
     ]);
+
     let result = routes.post(&txn, &path, params).await.unwrap();
     assert_eq!(Value::opt_cast_from(result), Some(Value::from(true)));
 }
@@ -358,7 +356,7 @@ async fn native_values_own_their_operations() {
     let params = Map::from_iter([
         (
             "string".parse().unwrap(),
-            State::from(Value::from("x".repeat(txn.materialized_text_bytes()))),
+            State::from(Value::from("x".repeat(1024 * 1024))),
         ),
         ("number".parse().unwrap(), State::from(7_u64)),
     ]);
@@ -537,17 +535,17 @@ async fn terminal_tensor_members_delegate_keys_and_return_read_only_views() {
 }
 
 #[tokio::test]
-async fn concatenation_uses_the_host_text_limit() {
+async fn concatenation_enforces_the_text_output_limit() {
     let (_root, txn) = TestTxn::new();
     let path = ["concat".parse().unwrap()];
-    let bytes = txn.materialized_text_bytes();
+    let bytes = 1024 * 1024;
     let left = State::from(Value::from("x".repeat(bytes - 2)));
     for (suffix, accepted) in [("é", true), ("é!", false)] {
         let params = Map::from_iter([("r".parse().unwrap(), State::from(Value::from(suffix)))]);
         let result = left.post(&txn, &path, params).await;
         if accepted {
             assert!(
-                matches!(result.unwrap(), State::Value(Value::String(text)) if text.len() == bytes)
+                matches!(result.unwrap(), State::Scalar(Scalar::Value(Value::String(text))) if text.len() == bytes)
             );
         } else {
             assert_eq!(result.unwrap_err().code(), tc_error::ErrorKind::BadRequest);
@@ -584,6 +582,7 @@ async fn number_routes_use_checked_operations() {
         .post(&txn, &["not".parse().unwrap()], Map::new())
         .await
         .unwrap();
+
     assert_eq!(Value::opt_cast_from(result), Some(Value::from(false)));
 
     let subject = State::from(Value::Tuple(vec![Value::from(5_u64)]));
@@ -592,5 +591,6 @@ async fn number_routes_use_checked_operations() {
         .post(&txn, &["eq".parse().unwrap()], params)
         .await
         .unwrap_err();
+
     assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
 }

@@ -4,9 +4,7 @@ use std::borrow::Cow;
 
 use number_general::Number;
 use safecast::TryCastFrom;
-use tc_collection::table::Table;
-use tc_collection::tensor::Tensor;
-use tc_collection::Collection;
+use tc_collection::{table::Table, tensor::Tensor, Collection};
 use tc_ir::{Map, Scalar};
 use tc_value::Value;
 
@@ -16,9 +14,7 @@ use crate::Object;
 /// Native construction must respect the codec's structural nesting contract.
 #[derive(Clone)]
 pub enum State<Txn: tc_collection::StorageContext> {
-    Value(Value),
-    Op(tc_ir::OpDef),
-    Ref(Box<tc_ir::TCRef>),
+    Scalar(Scalar),
     Map(Map<State<Txn>>),
     Tuple(Vec<State<Txn>>),
     Collection(Collection<Txn>),
@@ -29,9 +25,7 @@ pub enum State<Txn: tc_collection::StorageContext> {
 impl<Txn: tc_collection::StorageContext + std::fmt::Debug> std::fmt::Debug for State<Txn> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Value(value) => f.debug_tuple("Value").field(value).finish(),
-            Self::Op(value) => f.debug_tuple("Op").field(value).finish(),
-            Self::Ref(value) => f.debug_tuple("Ref").field(value).finish(),
+            Self::Scalar(scalar) => f.debug_tuple("Scalar").field(scalar).finish(),
             Self::Map(value) => write!(f, "Map({:?})", **value),
             Self::Tuple(value) => f.debug_tuple("Tuple").field(value).finish(),
             Self::Collection(value) => f.debug_tuple("Collection").field(value).finish(),
@@ -56,9 +50,7 @@ impl<Txn: tc_collection::StorageContext> State<Txn> {
     pub fn within_depth(&self, remaining: usize) -> bool {
         match self {
             Self::Collection(_) | Self::Chain(_) => true,
-            Self::Value(value) => value.within_depth(remaining),
-            Self::Op(op) => op.within_depth(remaining),
-            Self::Ref(reference) => reference.within_depth(remaining),
+            Self::Scalar(scalar) => scalar.within_depth(remaining),
             Self::Map(values) => remaining
                 .checked_sub(1)
                 .is_some_and(|n| values.values().all(|value| value.within_depth(n))),
@@ -87,7 +79,7 @@ impl<Txn: tc_collection::StorageContext> State<Txn> {
 
     fn within_value_depth(&self, remaining: usize) -> bool {
         match self {
-            Self::Value(value) => value.within_depth(remaining),
+            Self::Scalar(scalar) => scalar.within_value_depth(remaining),
             Self::Tuple(items) => {
                 remaining > 0
                     && items
@@ -110,19 +102,19 @@ impl<Txn: tc_collection::StorageContext> State<Txn> {
     }
 
     pub fn is_none(&self) -> bool {
-        matches!(self, Self::Value(Value::None))
+        matches!(self, Self::Scalar(Scalar::Value(Value::None)))
     }
 }
 
 impl<Txn: tc_collection::StorageContext> Default for State<Txn> {
     fn default() -> Self {
-        State::Value(Value::None)
+        Self::from(Value::None)
     }
 }
 
 impl<Txn: tc_collection::StorageContext> From<Value> for State<Txn> {
     fn from(value: Value) -> Self {
-        State::Value(value)
+        Self::Scalar(Scalar::Value(value))
     }
 }
 
@@ -137,9 +129,7 @@ impl<Txn: tc_collection::StorageContext> From<Scalar> for State<Txn> {
                     .map(|(id, value)| (id, Self::from(value)))
                     .collect(),
             ),
-            Scalar::Value(value) => Self::from(value),
-            Scalar::Op(op) => Self::Op(op),
-            Scalar::Ref(reference) => Self::Ref(reference),
+            scalar => Self::Scalar(scalar),
         }
     }
 }
@@ -169,12 +159,12 @@ impl<Txn: tc_collection::StorageContext> From<Map<bool>> for State<Txn> {
 // Borrowing recognizes only an embedded Value. Owned casts can also convert tuples.
 impl<'a, Txn: tc_collection::StorageContext> TryCastFrom<&'a State<Txn>> for &'a Value {
     fn can_cast_from(state: &&'a State<Txn>) -> bool {
-        matches!(state, State::Value(_))
+        matches!(state, State::Scalar(Scalar::Value(_)))
     }
 
     fn opt_cast_from(state: &'a State<Txn>) -> Option<Self> {
         match state {
-            State::Value(value) => Some(value),
+            State::Scalar(Scalar::Value(value)) => Some(value),
             _ => None,
         }
     }
@@ -207,7 +197,8 @@ impl<Txn: tc_collection::StorageContext> TryCastFrom<State<Txn>> for Value {
 // The complete State/Scalar/Value shape has already passed the shared depth checks.
 fn state_into_value<Txn: tc_collection::StorageContext>(state: State<Txn>) -> Option<Value> {
     match state {
-        State::Value(value) => Some(value),
+        State::Scalar(Scalar::Value(value)) => Some(value),
+        State::Scalar(scalar) => Value::opt_cast_from(scalar),
         State::Tuple(items) => items
             .into_iter()
             .map(state_into_value)
@@ -235,13 +226,18 @@ impl<Txn: tc_collection::StorageContext> TryCastFrom<State<Txn>> for Vec<Value> 
 
 impl<Txn: tc_collection::StorageContext> TryCastFrom<State<Txn>> for Vec<State<Txn>> {
     fn can_cast_from(state: &State<Txn>) -> bool {
-        matches!(state, State::Tuple(_) | State::Value(Value::Tuple(_)))
+        matches!(
+            state,
+            State::Tuple(_) | State::Scalar(Scalar::Value(Value::Tuple(_)))
+        )
     }
 
     fn opt_cast_from(state: State<Txn>) -> Option<Self> {
         match state {
             State::Tuple(items) => Some(items),
-            State::Value(Value::Tuple(items)) => Some(items.into_iter().map(State::from).collect()),
+            State::Scalar(Scalar::Value(Value::Tuple(items))) => {
+                Some(items.into_iter().map(State::from).collect())
+            }
             _ => None,
         }
     }
@@ -313,7 +309,7 @@ impl<Txn: tc_collection::StorageContext> From<Table<Txn>> for State<Txn> {
 impl<Txn: tc_collection::StorageContext> TryCastFrom<State<Txn>> for Scalar {
     fn can_cast_from(state: &State<Txn>) -> bool {
         match state {
-            State::Value(_) | State::Op(_) | State::Ref(_) => true,
+            State::Scalar(_) => true,
             State::Tuple(items) => items.iter().all(Self::can_cast_from),
             State::Map(items) => items.values().all(Self::can_cast_from),
             _ => false,
@@ -322,9 +318,7 @@ impl<Txn: tc_collection::StorageContext> TryCastFrom<State<Txn>> for Scalar {
 
     fn opt_cast_from(state: State<Txn>) -> Option<Self> {
         match state {
-            State::Value(value) => Some(Scalar::Value(value)),
-            State::Op(op) => Some(Scalar::Op(op)),
-            State::Ref(reference) => Some(Scalar::Ref(reference)),
+            State::Scalar(scalar) => Some(scalar),
             State::Tuple(items) => items
                 .into_iter()
                 .map(Self::opt_cast_from)

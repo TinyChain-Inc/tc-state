@@ -9,7 +9,6 @@ async-hash = { path = "../deps/async-hash", version = "0.6" }
 bytes = "1"
 destream = { path = "../deps/destream", version = "0.10" }
 futures = "0.3"
-hex = "0.4"
 number-general = { path = "../deps/number-general", version = "0.14", default-features = false, features = ["stream"] }
 pathlink = { path = "../deps/pathlink", features = ["hash"] }
 safecast = "0.2"

@@ -72,8 +72,8 @@ round trips. Prototype lookup verifies its digest against the installed
 definition before selecting a member. Other invocations inherit the caller's
 execution scope.
 
-Native State stores values, operation definitions, and references as separate
-leaves. Conversion from IR lifts ordinary maps and tuples into State
+Native State delegates values, operation definitions, and references to
+`State::Scalar`. Conversion from IR lifts ordinary maps and tuples into State
 containers. The typed Value tuple keeps its scalar representation on the wire.
 
 ## Non-responsibilities
@@ -91,7 +91,7 @@ conversion; strings, containers, and other State variants are not coerced.
 
 Value conversion accepts embedded Values, eligible Scalar tuples, and State
 tuples recursively. All three share Value's tuple-depth allowance, checked before
-conversion constructs containers. Explicit null uses `State::Value(Value::None)`
+conversion constructs containers. Explicit null uses `State::Scalar(Scalar::Value(Value::None))`
 in both decoded and native State. Structural tuples
 become element sequences in `Vec<Value>` conversion; an embedded Value, including
 a Value tuple, remains one sequence element. Leaf semantics belong to `tc-value`,

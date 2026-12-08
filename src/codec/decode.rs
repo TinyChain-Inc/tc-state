@@ -1,11 +1,10 @@
 use std::collections::btree_map::Entry;
 
-use destream::de::{FromStream, self};
+use destream::de::{self, FromStream};
 use pathlink::PathBuf;
 use tc_collection::StorageContext;
 use tc_ir::{Id, Map};
-use tc_value::Value;
-use tc_value::class::NativeClass;
+use tc_value::{class::NativeClass, Value};
 
 use crate::codec::class::{ObjectType, StateType};
 use crate::{ClassDef, ClassInstance, Object, State};

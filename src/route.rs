@@ -2,31 +2,18 @@
 
 use std::borrow::Cow;
 use std::collections::btree_map::Entry;
-use std::future::Future;
+use std::fmt;
 
 use number_general::{IntType, NumberClass, UIntType};
-use pathlink::PathSegment;
+use pathlink::{Path, PathSegment};
 use safecast::TryCastFrom;
 use tc_ir::{
-    DeleteHandler, GetHandler, Handler, Map, OpDef, PostHandler, PutHandler, Route, Scalar,
+    DeleteHandler, GetHandler, Handler, HandlerFuture, Map, Method, OpDef, PostHandler, PutHandler,
+    Route, Scalar,
 };
-use tc_value::Value;
+use tc_value::{string::TCStringExt, Value};
 
-use super::state::items;
-use super::{ClassDef, ClassInstance, Object, State};
-
-/// Trusted host capability for executing a bound operation definition.
-///
-/// State routes bind methods; the server owns scheduling, admission, deadlines,
-/// and cancellation. This capability does not independently grant permissions.
-pub trait OpExecutor: super::Gateway {
-    fn execute_op(
-        &self,
-        definition: OpDef,
-        args: State<Self>,
-        subject: Option<std::sync::Arc<State<Self>>>,
-    ) -> impl Future<Output = tc_error::TCResult<State<Self>>> + Send;
-}
+use super::{state::items, ClassDef, ClassInstance, Object, OpExecutor, State};
 
 impl<'a, Txn> Handler<'a, State<Txn>> for &'a ClassDef
 where
@@ -105,17 +92,11 @@ struct InstanceHandler<'a, Txn: OpExecutor> {
     path: Vec<PathSegment>,
 }
 
-enum OwnedMember<Txn: tc_collection::StorageContext> {
-    State(State<Txn>),
-    Method(Txn, OpDef),
-    Parent,
-}
-
 async fn instance_member<Txn: OpExecutor>(
     instance: &ClassInstance<Txn>,
     txn: &Txn,
     name: &tc_ir::Id,
-) -> tc_error::TCResult<OwnedMember<Txn>> {
+) -> tc_error::TCResult<Option<(Scalar, Txn)>> {
     let (mut class, mut scope) = txn.resolve_class(instance.class().identity()).await?;
     if class.digest() != instance.class().digest() {
         return Err(tc_error::TCError::bad_request(
@@ -130,14 +111,11 @@ async fn instance_member<Txn: OpExecutor>(
             .map_err(tc_error::TCError::bad_request)?;
 
         if let Some(value) = class.prototype().get(name) {
-            return Ok(match value {
-                Scalar::Op(definition) => OwnedMember::Method(scope, definition.clone()),
-                value => OwnedMember::State(State::from(value.clone())),
-            });
+            return Ok(Some((value.clone(), scope)));
         }
 
         let Some(superclass) = class.user_defined_superclass() else {
-            return Ok(OwnedMember::Parent);
+            return Ok(None);
         };
 
         ancestry
@@ -148,209 +126,112 @@ async fn instance_member<Txn: OpExecutor>(
     }
 }
 
-// Structural selection owns no execution policy. Native leaves retain their
-// concrete routes, and bound methods retain their original subject and origin.
-enum Selected<'a, Txn: tc_collection::StorageContext> {
-    Native(Cow<'a, State<Txn>>, Vec<PathSegment>, String),
-    Member(Cow<'a, State<Txn>>, String),
-    Method(Box<dyn Handler<'a, State<Txn>> + 'a>, String),
-}
-
 impl<'a, Txn: OpExecutor> InstanceHandler<'a, Txn> {
-    async fn select(
+    async fn call<R>(
         self,
         txn: &Txn,
-        observe_member: bool,
-    ) -> tc_error::TCResult<Selected<'a, Txn>> {
-        let mut state = None;
+        method: Method,
+        invoke: impl for<'h> FnOnce(
+            Box<dyn Handler<'h, State<Txn>> + 'h>,
+            &'h Txn,
+        ) -> Option<HandlerFuture<'h, R>>,
+    ) -> tc_error::TCResult<R> {
+        let mut instance = self.instance;
         let mut path = self.path.as_slice();
-        // Public routing preserves this path while Maps transparently consume
-        // segments; an Instance delegation starts a new diagnostic boundary.
-        let mut diagnostic = path;
+        let mut diagnostic;
+
         loop {
-            let step = state.map_or(StructuralStep::Instance(self.instance), |state| {
-                structural_step(state, path)
-            });
-
-            match step {
-                StructuralStep::Parent(parent) => state = Some(parent),
-                StructuralStep::Child(member) => {
-                    state = Some(member);
-                    path = &path[1..];
+            let name = &path[0];
+            let state = if let Some(member) = instance.members().get(name.as_str()) {
+                path = &path[1..];
+                diagnostic = path;
+                if method == Method::Get && observes_member(member, path) {
+                    let handler = Box::new(MemberValue(|| member.clone()));
+                    return call_handler(
+                        Some(handler),
+                        txn,
+                        method,
+                        diagnostic_path(&Path::from(diagnostic)),
+                        invoke,
+                    )
+                    .await;
                 }
-                StructuralStep::Member(member) => {
-                    return Ok(Selected::Member(
-                        Cow::Borrowed(member),
-                        path_string(diagnostic),
-                    ));
-                }
-                StructuralStep::Instance(instance) => {
-                    let name = path[0]
-                        .as_str()
-                        .parse::<tc_ir::Id>()
-                        .map_err(tc_error::TCError::bad_request)?;
 
-                    if let Some(member) = instance.members().get(&name) {
+                member
+            } else {
+                match instance_member(instance, txn, name).await? {
+                    Some((Scalar::Op(definition), scope)) => {
+                        if path.len() != 1 {
+                            return Err(tc_error::TCError::not_found(Path::from(path)));
+                        }
+
+                        let handler = Box::new(BoundMethod {
+                            subject: move || State::from(Object::Instance(instance.clone())),
+                            definition: Cow::Owned(definition),
+                            scope: Some(scope),
+                        });
+
+                        return call_handler(Some(handler), txn, method, "Class method", invoke)
+                            .await;
+                    }
+                    Some((member, _)) => {
                         path = &path[1..];
+                        let member = State::from(member);
+                        let handler = if path.is_empty() && method == Method::Get {
+                            Some(Box::new(MemberValue(move || member)) as Box<dyn Handler<'_, _>>)
+                        } else {
+                            member.route(path)
+                        };
+
+                        return call_handler(
+                            handler,
+                            txn,
+                            method,
+                            diagnostic_path(&Path::from(path)),
+                            invoke,
+                        )
+                        .await;
+                    }
+                    None => {
                         diagnostic = path;
-                        if observe_member && observes_member(member, path) {
-                            return Ok(Selected::Member(Cow::Borrowed(member), String::new()));
-                        }
-
-                        state = Some(member);
-                        continue;
-                    }
-
-                    match instance_member(instance, txn, &name).await? {
-                        OwnedMember::Parent => {
-                            diagnostic = path;
-                            state = Some(instance.parent());
-                        }
-                        OwnedMember::State(member) => {
-                            path = &path[1..];
-                            if path.is_empty() && observe_member {
-                                return Ok(Selected::Member(Cow::Owned(member), String::new()));
-                            }
-
-                            return Ok(Selected::Native(
-                                Cow::Owned(member),
-                                path.to_vec(),
-                                path_string(path),
-                            ));
-                        }
-                        OwnedMember::Method(scope, definition) => {
-                            if path.len() != 1 {
-                                return Err(tc_error::TCError::not_found(path_string(path)));
-                            }
-
-                            return Ok(Selected::Method(
-                                Box::new(BoundMethod {
-                                    subject: move || {
-                                        State::from(Object::Instance(instance.clone()))
-                                    },
-                                    definition: Cow::Owned(definition),
-                                    scope: Some(scope),
-                                }),
-                                "Class method".into(),
-                            ));
-                        }
+                        instance.parent()
                     }
                 }
-                StructuralStep::Native => {
-                    return Ok(Selected::Native(
-                        Cow::Borrowed(state.expect("selected native owner")),
-                        path.to_vec(),
-                        path_string(diagnostic),
-                    ));
+            };
+
+            let (state, remaining) = descend(state, path);
+            path = remaining;
+            if let State::Object(object) = state {
+                if let Object::Instance(nested) = object.as_ref() {
+                    instance = nested;
+                    continue;
                 }
             }
+
+            return call_handler(
+                route_leaf(state, path),
+                txn,
+                method,
+                diagnostic_path(&Path::from(diagnostic)),
+                invoke,
+            )
+            .await;
         }
     }
+}
 
-    async fn get(self, txn: &Txn, key: Scalar) -> tc_error::TCResult<State<Txn>> {
-        match self.select(txn, true).await? {
-            Selected::Member(state, _) => Ok(state.into_owned()),
-            Selected::Native(state, path, diagnostic) => {
-                let handler = state
-                    .route(&path)
-                    .ok_or_else(|| tc_error::TCError::not_found(diagnostic.clone()))?;
+async fn call_handler<'a, Txn: OpExecutor, R>(
+    handler: Option<Box<dyn Handler<'a, State<Txn>> + 'a>>,
+    txn: &'a Txn,
+    method: Method,
+    diagnostic: impl fmt::Display,
+    invoke: impl FnOnce(Box<dyn Handler<'a, State<Txn>> + 'a>, &'a Txn) -> Option<HandlerFuture<'a, R>>,
+) -> tc_error::TCResult<R> {
+    let handler = handler.ok_or_else(|| tc_error::TCError::not_found(&diagnostic))?;
+    let future = invoke(handler, txn)
+        .ok_or_else(|| tc_error::TCError::method_not_allowed(method, diagnostic))?;
 
-                let get = handler.get().ok_or_else(|| {
-                    tc_error::TCError::method_not_allowed(tc_ir::Method::Get, diagnostic)
-                })?;
-
-                get(txn, key).await
-            }
-            Selected::Method(method, path) => {
-                let get = method.get().ok_or_else(|| {
-                    tc_error::TCError::method_not_allowed(tc_ir::Method::Get, path)
-                })?;
-
-                get(txn, key).await
-            }
-        }
-    }
-
-    async fn put(self, txn: &Txn, key: Scalar, value: State<Txn>) -> tc_error::TCResult<()> {
-        match self.select(txn, false).await? {
-            Selected::Member(_, path) => Err(tc_error::TCError::method_not_allowed(
-                tc_ir::Method::Put,
-                path,
-            )),
-            Selected::Native(state, path, diagnostic) => {
-                let handler = state
-                    .route(&path)
-                    .ok_or_else(|| tc_error::TCError::not_found(diagnostic.clone()))?;
-
-                let put = handler.put().ok_or_else(|| {
-                    tc_error::TCError::method_not_allowed(tc_ir::Method::Put, diagnostic)
-                })?;
-
-                put(txn, key, value).await
-            }
-            Selected::Method(method, path) => {
-                let put = method.put().ok_or_else(|| {
-                    tc_error::TCError::method_not_allowed(tc_ir::Method::Put, path)
-                })?;
-
-                put(txn, key, value).await
-            }
-        }
-    }
-
-    async fn post(self, txn: &Txn, params: Map<State<Txn>>) -> tc_error::TCResult<State<Txn>> {
-        match self.select(txn, false).await? {
-            Selected::Member(_, path) => Err(tc_error::TCError::method_not_allowed(
-                tc_ir::Method::Post,
-                path,
-            )),
-            Selected::Native(state, path, diagnostic) => {
-                let handler = state
-                    .route(&path)
-                    .ok_or_else(|| tc_error::TCError::not_found(diagnostic.clone()))?;
-
-                let post = handler.post().ok_or_else(|| {
-                    tc_error::TCError::method_not_allowed(tc_ir::Method::Post, diagnostic)
-                })?;
-
-                post(txn, params).await
-            }
-            Selected::Method(method, path) => {
-                let post = method.post().ok_or_else(|| {
-                    tc_error::TCError::method_not_allowed(tc_ir::Method::Post, path)
-                })?;
-
-                post(txn, params).await
-            }
-        }
-    }
-
-    async fn delete(self, txn: &Txn, key: Scalar) -> tc_error::TCResult<()> {
-        match self.select(txn, false).await? {
-            Selected::Member(_, path) => Err(tc_error::TCError::method_not_allowed(
-                tc_ir::Method::Delete,
-                path,
-            )),
-            Selected::Native(state, path, diagnostic) => {
-                let handler = state
-                    .route(&path)
-                    .ok_or_else(|| tc_error::TCError::not_found(diagnostic.clone()))?;
-
-                let delete = handler.delete().ok_or_else(|| {
-                    tc_error::TCError::method_not_allowed(tc_ir::Method::Delete, diagnostic)
-                })?;
-
-                delete(txn, key).await
-            }
-            Selected::Method(method, path) => {
-                let delete = method.delete().ok_or_else(|| {
-                    tc_error::TCError::method_not_allowed(tc_ir::Method::Delete, path)
-                })?;
-
-                delete(txn, key).await
-            }
-        }
-    }
+    future.await
 }
 
 impl<'a, Txn: OpExecutor> Handler<'a, State<Txn>> for InstanceHandler<'a, Txn> {
@@ -358,7 +239,11 @@ impl<'a, Txn: OpExecutor> Handler<'a, State<Txn>> for InstanceHandler<'a, Txn> {
     where
         'txn: 'a,
     {
-        Some(Box::new(move |txn, key| Box::pin((*self).get(txn, key))))
+        Some(Box::new(move |txn, key| {
+            Box::pin(self.call(txn, Method::Get, |handler, txn| {
+                handler.get().map(|get| get(txn, key))
+            }))
+        }))
     }
 
     fn put<'txn>(self: Box<Self>) -> Option<PutHandler<'a, 'txn, State<Txn>>>
@@ -366,7 +251,9 @@ impl<'a, Txn: OpExecutor> Handler<'a, State<Txn>> for InstanceHandler<'a, Txn> {
         'txn: 'a,
     {
         Some(Box::new(move |txn, key, value| {
-            Box::pin((*self).put(txn, key, value))
+            Box::pin(self.call(txn, Method::Put, |handler, txn| {
+                handler.put().map(|put| put(txn, key, value))
+            }))
         }))
     }
 
@@ -375,7 +262,9 @@ impl<'a, Txn: OpExecutor> Handler<'a, State<Txn>> for InstanceHandler<'a, Txn> {
         'txn: 'a,
     {
         Some(Box::new(move |txn, params| {
-            Box::pin((*self).post(txn, params))
+            Box::pin(self.call(txn, Method::Post, |handler, txn| {
+                handler.post().map(|post| post(txn, params))
+            }))
         }))
     }
 
@@ -383,26 +272,20 @@ impl<'a, Txn: OpExecutor> Handler<'a, State<Txn>> for InstanceHandler<'a, Txn> {
     where
         'txn: 'a,
     {
-        Some(Box::new(move |txn, key| Box::pin((*self).delete(txn, key))))
+        Some(Box::new(move |txn, key| {
+            Box::pin(self.call(txn, Method::Delete, |handler, txn| {
+                handler.delete().map(|delete| delete(txn, key))
+            }))
+        }))
     }
 }
 
-fn path_string(path: &[PathSegment]) -> String {
-    path.iter().fold(String::new(), |mut path, segment| {
-        path.push('/');
-        path.push_str(segment.as_str());
+fn diagnostic_path<'a>(path: &'a Path<'_>) -> &'a (dyn fmt::Display + Sync) {
+    if path.is_empty() {
+        &""
+    } else {
         path
-    })
-}
-
-// Both borrowed routing and transaction-dependent Class lookup use these same
-// structural choices. Only Class ancestry resolution needs an asynchronous step.
-enum StructuralStep<'a, Txn: tc_collection::StorageContext> {
-    Parent(&'a State<Txn>),
-    Child(&'a State<Txn>),
-    Member(&'a State<Txn>),
-    Instance(&'a ClassInstance<Txn>),
-    Native,
+    }
 }
 
 fn observes_member<Txn: tc_collection::StorageContext>(
@@ -412,79 +295,81 @@ fn observes_member<Txn: tc_collection::StorageContext>(
     suffix.is_empty() && !matches!(member, State::Chain(_) | State::Collection(_))
 }
 
-fn structural_step<'a, Txn: tc_collection::StorageContext>(
+// Follow borrowed structure without growing the call stack. Leave exact map
+// observations at their owner so they remain read-only native handlers.
+fn descend<'a, 'p, Txn: tc_collection::StorageContext>(
+    mut state: &'a State<Txn>,
+    mut path: &'p [PathSegment],
+) -> (&'a State<Txn>, &'p [PathSegment]) {
+    loop {
+        match state {
+            State::Object(object) if path.is_empty() => {
+                let Object::Instance(instance) = object.as_ref() else {
+                    break;
+                };
+
+                state = instance.parent();
+            }
+            State::Map(members) => {
+                let Some((name, suffix)) = path.split_first() else {
+                    break;
+                };
+
+                let Some(member) = members.get(name.as_str()) else {
+                    break;
+                };
+
+                if observes_member(member, suffix) {
+                    break;
+                }
+
+                state = member;
+                path = suffix;
+            }
+            _ => break,
+        }
+    }
+
+    (state, path)
+}
+
+fn route_leaf<'a, Txn: OpExecutor>(
     state: &'a State<Txn>,
     path: &[PathSegment],
-) -> StructuralStep<'a, Txn> {
-    match &state {
-        State::Object(object) => match object.as_ref() {
-            Object::Instance(instance) if path.is_empty() => {
-                StructuralStep::Parent(instance.parent())
+) -> Option<Box<dyn Handler<'a, State<Txn>> + 'a>> {
+    match state {
+        State::Collection(collection) => collection.route(path),
+        State::Chain(chain) => chain.route(path),
+        State::Object(object) => object.route(path),
+        State::Scalar(Scalar::Value(value)) => match (value, path) {
+            (Value::String(text), [method]) if method.as_str() == "concat" => {
+                Some(Box::new(StringConcat(text)))
             }
-            Object::Instance(instance) => StructuralStep::Instance(instance),
-            Object::Class(_) => StructuralStep::Native,
+            (Value::String(text), [method]) if method.as_str() == "render" => {
+                Some(Box::new(Render(text)))
+            }
+            _ => value.route(path),
         },
+        State::Scalar(_) => None,
         State::Map(members) => {
-            let Some((name, suffix)) = path.split_first() else {
-                return StructuralStep::Native;
-            };
-
-            let Some(member) = members.get(name.as_str()) else {
-                return StructuralStep::Native;
-            };
-
-            if observes_member(member, suffix) {
-                StructuralStep::Member(member)
-            } else {
-                StructuralStep::Child(member)
+            if let [name] = path {
+                if let Some(member) = members.get(name.as_str()) {
+                    if observes_member(member, &[]) {
+                        return Some(Box::new(MemberValue(move || member.clone())));
+                    }
+                }
             }
+
+            MapRoute(state).handler(path)
         }
-        _ => StructuralStep::Native,
+        State::Tuple(_) => TupleRoute(state).handler(path),
     }
 }
 
-impl<Txn> Route<State<Txn>> for State<Txn>
-where
-    Txn: OpExecutor,
-{
+impl<Txn: OpExecutor> Route<State<Txn>> for State<Txn> {
     fn route<'a>(&'a self, path: &[PathSegment]) -> Option<Box<dyn Handler<'a, State<Txn>> + 'a>> {
-        let mut state = self;
-        let mut remaining = path;
-        loop {
-            match structural_step(state, remaining) {
-                StructuralStep::Parent(parent) => state = parent,
-                StructuralStep::Child(member) => {
-                    state = member;
-                    remaining = &remaining[1..];
-                }
-                StructuralStep::Member(member) => {
-                    return Some(Box::new(MemberValue(move || member.clone())));
-                }
-                StructuralStep::Instance(instance) => return route_instance(instance, remaining),
-                StructuralStep::Native => {
-                    return match &state {
-                        State::Collection(collection) => collection.route(remaining),
-                        State::Chain(chain) => chain.route(remaining),
-                        State::Object(object) => match object.as_ref() {
-                            Object::Class(class) => class.route(remaining),
-                            Object::Instance(_) => unreachable!("instance selected above"),
-                        },
-                        State::Value(value) => match (value, remaining) {
-                            (Value::String(text), [method]) if method.as_str() == "concat" => {
-                                Some(Box::new(StringConcat(text)))
-                            }
-                            (Value::String(text), [method]) if method.as_str() == "render" => {
-                                Some(Box::new(Render(text)))
-                            }
-                            _ => value.route(remaining),
-                        },
-                        State::Op(_) | State::Ref(_) => None,
-                        State::Map(_) => MapRoute(state).handler(remaining),
-                        State::Tuple(_) => TupleRoute(state).handler(remaining),
-                    };
-                }
-            }
-        }
+        let (state, remaining) = descend(self, path);
+        route_leaf(state, remaining)
     }
 }
 
@@ -673,17 +558,11 @@ macro_rules! native_handler {
 }
 
 native_handler!(Length, length);
-
 native_handler!(Head, head);
-
 native_handler!(Tail, tail);
-
 native_handler!(Slice, slice);
-
 native_handler!(Concat, concat);
-
 native_handler!(Lookup, get);
-
 native_handler!(Fold, fold);
 
 async fn length<Txn: OpExecutor>(
@@ -780,25 +659,19 @@ impl<'a, Txn: OpExecutor> Handler<'a, State<Txn>> for StringConcat<'a> {
     where
         'txn: 'a,
     {
-        Some(Box::new(move |txn, mut params| {
+        Some(Box::new(move |_, mut params| {
             Box::pin(async move {
                 let right = take(&mut params, "r")?;
                 let right = string(&right).ok_or_else(|| {
                     tc_error::TCError::bad_request("expected string concat parameter r")
                 })?;
-                let limit = txn.materialized_text_bytes();
-                if self
-                    .0
-                    .len()
-                    .checked_add(right.len())
-                    .is_none_or(|len| len > limit)
-                {
-                    return Err(tc_error::TCError::bad_request(format!(
-                        "concatenated text exceeds {limit} bytes"
-                    )));
-                }
 
-                Ok(State::from(Value::String([self.0, right].concat())))
+                self.0
+                    .concat_checked(right)
+                    .map(|text| State::from(Value::String(text)))
+                    .ok_or_else(|| {
+                        tc_error::TCError::bad_request("concatenated text exceeds the output limit")
+                    })
             })
         }))
     }
@@ -811,14 +684,15 @@ impl<'a, Txn: OpExecutor> Handler<'a, State<Txn>> for Render<'a> {
     where
         'txn: 'a,
     {
-        Some(Box::new(move |txn, params| {
+        Some(Box::new(move |_, params| {
             Box::pin(async move {
                 let params = params
                     .iter()
                     .map(|(key, state)| Ok((key, value(state, key.as_str())?)))
                     .collect::<tc_error::TCResult<Vec<_>>>()?;
 
-                tc_value::string::render(self.0, params, txn.materialized_text_bytes())
+                self.0
+                    .render(params)
                     .map(|rendered| State::from(Value::String(rendered)))
                     .map_err(tc_error::TCError::bad_request)
             })
@@ -849,7 +723,7 @@ async fn fold<Txn: OpExecutor>(
 
     let op_state = take(&mut params, "op")?;
     let op = match op_state {
-        State::Op(op) => op,
+        State::Scalar(Scalar::Op(op)) => op,
         _ => return Err(tc_error::TCError::bad_request("expected op to be an OpDef")),
     };
 
@@ -950,11 +824,9 @@ fn state_params<Txn: tc_collection::StorageContext>(
 ) -> tc_error::TCResult<Map<State<Txn>>> {
     match state {
         State::Map(map) => Ok(map),
-        state @ (State::Value(_) | State::Op(_) | State::Ref(_)) => {
-            Ok([("state".parse().expect("static state id"), state)]
-                .into_iter()
-                .collect())
-        }
+        state @ State::Scalar(_) => Ok([("state".parse().expect("static state id"), state)]
+            .into_iter()
+            .collect()),
         _ => Err(tc_error::TCError::bad_request(
             "expected map for reduce state",
         )),

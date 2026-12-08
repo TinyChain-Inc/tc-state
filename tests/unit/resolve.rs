@@ -1,10 +1,17 @@
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use tc_ir::{Transaction, TxnId};
+use pathlink::{path_label, Link, PathLabel};
+use safecast::TryCastFrom;
+use tc_error::{TCError, TCResult};
+use tc_ir::{
+    Cond, ForEach, Id, Map, OpDef, OpRef, Public, Scalar, Subject, TCRef, Transaction, TxnId,
+};
+use tc_value::Value;
 
-use crate::Gateway;
+use super::{resolve_ref, resolve_scalar, Target};
 use crate::state::tests::{TempRoot, TestTxn};
-use super::*;
+use crate::{Gateway, OpExecutor, State};
 
 type SubjectLog = Vec<Option<Arc<State<MockTxn>>>>;
 
@@ -62,10 +69,6 @@ impl tc_collection::StorageContext for MockTxn {
 }
 
 impl Gateway for MockTxn {
-    fn materialized_text_bytes(&self) -> usize {
-        1024
-    }
-
     fn check_write(&self) -> TCResult<()> {
         if self.read_only {
             Err(TCError::unauthorized("read-only execution"))
@@ -125,7 +128,7 @@ async fn fold_item_cannot_replace_an_accumulator_binding() {
                 "item_name".parse().unwrap(),
                 State::from(Value::from("item")),
             ),
-            ("op".parse().unwrap(), State::Op(op.clone())),
+            ("op".parse().unwrap(), State::Scalar(Scalar::Op(op.clone()))),
             ("value".parse().unwrap(), State::from(value)),
         ]);
 
@@ -142,8 +145,11 @@ async fn fold_item_cannot_replace_an_accumulator_binding() {
 
 #[tokio::test]
 async fn preserves_outbound_transaction_and_concrete_subject() {
+    const MATH: PathLabel = path_label(&["lib", "example-devco", "math", "1.0.0"]);
+    const FLAG: PathLabel = path_label(&["lib", "example-devco", "flag", "1.0.0"]);
+
     let (_root, txn) = MockTxn::new();
-    let target: Link = "/lib/example-devco/math/1.0.0".parse().expect("target");
+    let target = Link::from(MATH);
     let get = TCRef::Op(OpRef::Get((
         Subject::Link(target.clone()),
         Scalar::default(),
@@ -168,10 +174,7 @@ async fn preserves_outbound_transaction_and_concrete_subject() {
 
     let subject = State::from(Value::from("instance"));
     let cond = TCRef::Cond(Box::new(Cond::new(
-        TCRef::Op(OpRef::Get((
-            Subject::Link("/lib/example-devco/flag/1.0.0".parse().expect("flag")),
-            Scalar::default(),
-        ))),
+        TCRef::Op(OpRef::Get((Subject::Link(FLAG.into()), Scalar::default()))),
         Scalar::Op(OpDef::Post(vec![(
             "result".parse().unwrap(),
             Scalar::default(),

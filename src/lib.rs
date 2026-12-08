@@ -8,17 +8,20 @@ mod route;
 mod state;
 mod view;
 
-pub use class::{
+pub use tc_collection::{
+    tensor::{AxisRange, Range, Tensor, TensorReduceResult},
+    Collection,
+};
+pub use tc_value::class::{Class, NativeClass};
+
+pub use self::class::{
     validate_classes, ClassDef, ClassError, ClassInstance, Object, MAX_INHERITANCE_DEPTH,
 };
-pub use codec::{
+pub use self::codec::{
     decode_state, BTreeType, CollectionType, ObjectType, StateType, TableType, TensorType,
 };
-pub use gateway::Gateway;
-pub use resolve::{resolve_ref, resolve_scalar as resolve};
-pub use route::{route_scalar, OpExecutor};
-pub use state::State;
-pub use tc_collection::tensor::{AxisRange, Range, Tensor, TensorReduceResult};
-pub use tc_collection::Collection;
-pub use tc_value::class::{Class, NativeClass};
-pub use view::{ObjectView, StateView};
+pub use self::gateway::{Gateway, OpExecutor};
+pub use self::resolve::{resolve_ref, resolve_scalar as resolve};
+pub use self::route::route_scalar;
+pub use self::state::State;
+pub use self::view::{ObjectView, StateView};

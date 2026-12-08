@@ -1,9 +1,10 @@
 use async_hash::{Digest, Hash, Output};
 use pathlink::{label, path_label, Label, PathBuf, PathLabel, PathSegment};
-
 pub use tc_collection::CollectionType;
-use tc_value::class::{Class, NativeClass};
-use tc_value::ValueType;
+use tc_value::{
+    class::{Class, NativeClass},
+    ValueType,
+};
 
 const OBJECT_PREFIX: PathLabel = path_label(&["state", "object"]);
 const LABEL_CLASS: Label = label("class");

@@ -61,9 +61,7 @@ where
             .map_err(|error| TCError::internal(format!("cannot reserve view frames: {error}")))?;
 
         let mut view = match current {
-            State::Value(value) => StateView::Scalar(Scalar::Value(value)),
-            State::Op(op) => StateView::Scalar(Scalar::Op(op)),
-            State::Ref(reference) => StateView::Scalar(Scalar::Ref(reference)),
+            State::Scalar(scalar) => StateView::Scalar(scalar),
             State::Collection(collection) => {
                 StateView::Collection(collection.into_view(txn.clone()).await?)
             }

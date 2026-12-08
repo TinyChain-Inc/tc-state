@@ -1,10 +1,14 @@
 use std::collections::BTreeMap;
 
+use async_hash::{Digest, Hash as AsyncHash};
 use bytes::Bytes;
 use futures::{stream, TryStreamExt};
+use pathlink::{label, path_label, Link, PathLabel};
+use tc_ir::{Id, Map, Scalar, Typed};
 use tc_value::Value;
 
-use super::*;
+use super::{validate_classes, ClassDef, ClassError, MAX_INHERITANCE_DEPTH};
+use crate::StateType;
 
 fn id(value: &str) -> Id {
     value.parse().expect("Id")
@@ -15,9 +19,9 @@ fn scalar(value: u64) -> Scalar {
 }
 
 fn class_link(name: &str) -> Link {
-    format!("/class/example-devco/{name}/1.0.0")
-        .parse()
-        .expect("Class identity")
+    const PREFIX: PathLabel = path_label(&["class", "example-devco"]);
+
+    Link::from(PREFIX).append(id(name)).append(label("1.0.0"))
 }
 
 fn class(name: &str, parent: Link, members: &[(&str, Scalar)]) -> ClassDef {
@@ -58,13 +62,8 @@ fn validation_accepts_same_kind_override_and_rejects_kind_change() {
 
 #[test]
 fn batch_validation_accepts_inherited_prototypes() {
-    let base_id: Link = "/class/example-devco/base/1.0.0"
-        .parse()
-        .expect("base identity");
-
-    let derived_id: Link = "/class/example-devco/derived/1.0.0"
-        .parse()
-        .expect("derived identity");
+    let base_id = class_link("base");
+    let derived_id = class_link("derived");
 
     let base = ClassDef::new(
         base_id.clone(),
@@ -82,11 +81,8 @@ fn batch_validation_accepts_inherited_prototypes() {
 }
 
 #[tokio::test]
-async fn validated_class_codec_is_symmetric_and_digest_checked() {
-    let identity: Link = "/class/example-devco/vector/1.0.0"
-        .parse()
-        .expect("identity");
-
+async fn class_codec_is_symmetric_and_derives_the_digest() {
+    let identity = class_link("vector");
     let parent = tc_ir::SCALAR_TUPLE.into();
     let prototype: Map<Scalar> = [(id("dimensions"), scalar(3))].into_iter().collect();
     let definition = ClassDef::new(identity, parent, prototype);
@@ -95,10 +91,12 @@ async fn validated_class_codec_is_symmetric_and_digest_checked() {
     previous_digest.update(AsyncHash::<async_hash::Sha256>::hash(Typed(
         definition.prototype(),
     )));
+
     assert_eq!(
         definition.digest().as_slice(),
         previous_digest.finalize().as_slice()
     );
+
     let encoded = destream_json::encode(definition.clone()).expect("encode");
     let decoded: ClassDef = destream_json::try_decode((), encoded)
         .await
@@ -107,36 +105,38 @@ async fn validated_class_codec_is_symmetric_and_digest_checked() {
     assert_eq!(decoded, definition);
     assert_eq!(decoded.extends(), &Link::from(tc_ir::SCALAR_TUPLE));
 
-    let invalid = stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
-        br#"{"manifest_version":2,"identity":"/class/example-devco/vector/1.0.0","digest":["sha256","4c24b66b4b5a80be4e96597c5b70d653dc223fbe2d505b9c865f10c8f14c6e91"],"parent":"/state/tuple","prototype":{}}"#,
-    ))]);
-
-    assert!(destream_json::try_decode::<_, _, ClassDef>((), invalid)
-        .await
-        .is_err());
-
-    let mismatched = stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
-        br#"{"identity":"/class/example-devco/vector/1.0.0","digest":"0000000000000000000000000000000000000000000000000000000000000000","parent":"/state/scalar/tuple","prototype":{"dimensions":3}}"#,
-    ))]);
-
-    assert!(destream_json::try_decode::<_, _, ClassDef>((), mismatched)
-        .await
-        .is_err());
-
-    let wire = destream_json::encode(definition)
+    let borrowed = destream_json::encode(&definition)
         .unwrap()
         .try_collect::<Vec<_>>()
         .await
-        .unwrap();
+        .unwrap()
+        .concat();
 
-    let json = String::from_utf8(wire.concat()).unwrap();
-    let parent = format!(r#"{{"parent":"{}","#, tc_ir::SCALAR_TUPLE);
-    let repeated = json.replacen('{', &parent, 1);
-    assert!(
-        destream_json::decode::<_, ClassDef>((), stream::iter([Bytes::from(repeated)]))
+    let owned = destream_json::encode(definition.clone())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .concat();
+
+    let identity = definition.identity();
+    let parent = definition.extends();
+    let wire = format!(r#"["{identity}",{{"{parent}":{{"dimensions":3}}}}]"#);
+    assert_eq!(borrowed, wire.as_bytes());
+    assert_eq!(owned, wire.as_bytes());
+
+    for invalid in [
+        format!(r#"["{identity}"]"#),
+        format!(r#"["{identity}",{{}}]"#),
+        format!(r#"["{identity}",{{"{parent}":[]}}]"#),
+        format!(r#"["{identity}",{{"{parent}":{{}},"{parent}":{{}}}}]"#),
+        format!(r#"["{identity}",{{"{parent}":{{}}}},null]"#),
+    ] {
+        let source = stream::iter([Bytes::from(invalid)]);
+        assert!(destream_json::decode::<_, ClassDef>((), source)
             .await
-            .is_err()
-    );
+            .is_err());
+    }
 }
 
 #[test]
@@ -188,15 +188,20 @@ fn class_hash_includes_identity_and_leaves_typing_to_the_definition_digest() {
 
 #[tokio::test]
 async fn application_definition_round_trips_and_rejects_metadata() {
+    let parent = Link::new(
+        "https://example.com".parse().unwrap(),
+        class_link("base").into_path(),
+    );
+
     for fixture in [
-        include_bytes!("../../fixtures/class_definition.json").as_slice(),
-        br#"{"parent":"https://example.com/class/example-devco/base/1.0.0","prototype":{}}"#,
+        Bytes::from_static(include_bytes!("../../fixtures/class_definition.json")),
+        Bytes::from(format!(r#"{{"parent":"{parent}","prototype":{{}}}}"#)),
     ] {
         let identity = class_link("vector");
-        let definition: Scalar =
-            destream_json::decode((), stream::iter([Bytes::from_static(fixture)]))
-                .await
-                .expect("decode Class definition");
+        let definition: Scalar = destream_json::decode((), stream::iter([fixture]))
+            .await
+            .expect("decode Class definition");
+
         let class =
             ClassDef::from_definition(identity.clone(), definition).expect("Class definition");
 
@@ -204,6 +209,7 @@ async fn application_definition_round_trips_and_rejects_metadata() {
         let decoded = destream_json::try_decode((), encoded)
             .await
             .expect("decode Class definition");
+
         assert_eq!(ClassDef::from_definition(identity, decoded).unwrap(), class);
     }
 

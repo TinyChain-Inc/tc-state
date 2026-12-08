@@ -11,11 +11,12 @@ use tc_ir::{
     After, Cond, ForEach, Id, Map, OpDef, OpRef, Public, Scalar, ScalarRoutes, Subject, TCRef,
     While,
 };
-use tc_value::class::NativeClass;
-use tc_value::Value;
+use tc_value::{class::NativeClass, Value};
 
-use super::state::{items, Items};
-use super::{OpExecutor, State};
+use super::{
+    state::{items, Items},
+    OpExecutor, State,
+};
 
 enum Target<'a, Txn: OpExecutor> {
     Link(Link),
@@ -93,7 +94,7 @@ where
 
             let mut value = match current {
                 Scalar::Value(value) => State::from(value),
-                Scalar::Op(op) => State::Op(capture_op(op, values)?),
+                Scalar::Op(op) => State::Scalar(Scalar::Op(capture_op(op, values)?)),
                 Scalar::Tuple(items) => {
                     let mut remaining = items.into_iter();
                     if let Some(next) = remaining.next() {
@@ -381,7 +382,7 @@ where
 
 fn condition<Txn: tc_collection::StorageContext>(state: State<Txn>) -> TCResult<bool> {
     match state {
-        State::Value(Value::Number(number)) => Ok(number.cast_into()),
+        State::Scalar(Scalar::Value(Value::Number(number))) => Ok(number.cast_into()),
         _ => Err(TCError::bad_request("expected a scalar boolean condition")),
     }
 }
@@ -493,7 +494,7 @@ fn values_to_params_for_opdef<Txn: OpExecutor>(
 
 fn state_to_opdef<Txn: tc_collection::StorageContext>(state: State<Txn>) -> TCResult<OpDef> {
     match state {
-        State::Op(op) => Ok(op),
+        State::Scalar(Scalar::Op(op)) => Ok(op),
         _ => Err(TCError::bad_request("expected a callback OpDef")),
     }
 }

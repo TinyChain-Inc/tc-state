@@ -4,14 +4,14 @@ use bytes::Bytes;
 use destream::{de, en};
 use futures::{stream, StreamExt, TryStreamExt};
 use number_general::{FloatType, Number};
+use pathlink::{path_label, PathLabel};
 use safecast::{CastFrom, TryCastFrom};
 use tc_collection::PersistentFile;
 use tc_ir::{IntoView, Map, NetworkTime, Scalar, Transaction, TxnId};
-use tc_value::class::NativeClass;
-use tc_value::{NumberType, Value};
+use tc_value::{class::NativeClass, NumberType, Value};
 
-use crate::*;
-pub(crate) use temp_root::TempRoot;
+pub(crate) use self::temp_root::TempRoot;
+use crate::{ClassDef, ClassInstance, Collection, Object, State, Tensor};
 
 #[path = "../../common/temp_root.rs"]
 mod temp_root;
@@ -235,7 +235,7 @@ async fn recursive_value_conversions_share_one_depth_allowance() {
                 scalar = Scalar::Tuple(vec![scalar]);
             }
 
-            let mut state = TestState::from(scalar);
+            let mut state = TestState::Scalar(scalar);
             for _ in 0..state_depth {
                 state = State::Tuple(vec![state]);
             }
@@ -276,6 +276,7 @@ async fn recursive_value_conversions_share_one_depth_allowance() {
 
         for empty in [
             TestState::Tuple(vec![]),
+            TestState::Scalar(Scalar::Tuple(vec![])),
             TestState::from(Scalar::Tuple(vec![])),
             TestState::from(Value::Tuple(vec![])),
         ] {
@@ -310,9 +311,7 @@ fn scalar_value_tuple_uses_canonical_state_tuple_conversion() {
 
 #[tokio::test]
 async fn class_instance_round_trip_is_self_contained() {
-    let identity: pathlink::Link = "/class/example-devco/vector/1.0.0"
-        .parse()
-        .expect("Class identity");
+    const VECTOR: PathLabel = path_label(&["class", "example-devco", "vector", "1.0.0"]);
 
     let parent = tc_ir::SCALAR_TUPLE.into();
     let prototype: Map<_> = [(
@@ -322,7 +321,7 @@ async fn class_instance_round_trip_is_self_contained() {
     .into_iter()
     .collect();
 
-    let class = ClassDef::new(identity, parent, prototype);
+    let class = ClassDef::new(VECTOR.into(), parent, prototype);
     let borrowed = tbon::en::encode(&class)
         .unwrap()
         .try_fold(Vec::new(), |mut bytes, chunk| async move {
@@ -590,7 +589,7 @@ async fn state_map_round_trip_uses_plain_json_object() {
     let encoded = encode_json(state.into_view(view_txn).await.expect("state view")).await;
     let text = String::from_utf8(encoded.clone()).expect("utf-8");
     assert!(text.starts_with('{'));
-    assert!(!text.contains("/state/scalar/map"));
+    assert!(!text.contains(&tc_ir::SCALAR_MAP.to_string()));
     assert!(text.contains("\"status\""));
     assert!(text.contains("\"count\""));
 
