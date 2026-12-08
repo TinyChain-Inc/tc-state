@@ -1,6 +1,6 @@
 use std::collections::btree_map::Entry;
 
-use destream::de::{self, FromStream};
+use destream::de::{FromStream, self};
 use pathlink::PathBuf;
 use tc_collection::StorageContext;
 use tc_ir::{Id, Map};
@@ -40,11 +40,7 @@ pub async fn decode_state<Txn: StorageContext, D: de::Decoder>(
     match decoder.peek_kind().await? {
         de::Kind::Leaf => {
             let value = Box::pin(Value::from_stream((), decoder)).await?;
-            Ok(if matches!(value, Value::None) {
-                State::None
-            } else {
-                State::from(value)
-            })
+            Ok(State::from(value))
         }
         de::Kind::Seq => tuple(context, decoder, remaining).await,
         de::Kind::Map => {
@@ -56,12 +52,11 @@ pub async fn decode_state<Txn: StorageContext, D: de::Decoder>(
 
             let key = String::from_stream((), decoder).await?;
             decoder.finish_child(&mut cursor).await?;
-            if key.parse::<Id>().is_err() {
-                Box::pin(tagged(context, decoder, cursor, key, remaining)).await
-            } else {
-                Box::pin(map(context, decoder, cursor, key, remaining))
+            match key.parse::<Id>() {
+                Ok(id) => Box::pin(map(context, decoder, cursor, id, remaining))
                     .await
-                    .map(State::Map)
+                    .map(State::Map),
+                Err(_) => Box::pin(tagged(context, decoder, cursor, key, remaining)).await,
             }
         }
     }
@@ -91,18 +86,13 @@ async fn map<Txn: StorageContext, D: de::Decoder>(
     context: Txn,
     decoder: &mut D,
     mut cursor: de::Container,
-    mut key: String,
+    mut id: Id,
     remaining: usize,
 ) -> Result<Map<State<Txn>>, D::Error> {
     let remaining = descend::<D::Error>(remaining)?;
     let mut values = Map::new();
 
     loop {
-        let id = key
-            .parse::<Id>()
-            .map_err(|err| tc_error::bad_request!("invalid state map key ID: {err}"))
-            .map_err(de::Error::custom)?;
-
         let entry = match values.entry(id) {
             Entry::Vacant(entry) => entry,
             Entry::Occupied(_) => return Err(de::Error::custom("duplicate state map member")),
@@ -116,8 +106,9 @@ async fn map<Txn: StorageContext, D: de::Decoder>(
             return Ok(values);
         }
 
-        key = String::from_stream((), decoder).await?;
+        let key = String::from_stream((), decoder).await?;
         decoder.finish_child(&mut cursor).await?;
+        id = key.parse().map_err(de::Error::custom)?;
     }
 }
 
@@ -128,40 +119,33 @@ async fn tagged<Txn: StorageContext, D: de::Decoder>(
     key: String,
     remaining: usize,
 ) -> Result<State<Txn>, D::Error> {
-    let class = key
-        .parse::<PathBuf>()
-        .ok()
-        .as_deref()
-        .and_then(StateType::from_path);
-
-    let Some(class) = class else {
-        return Box::pin(tc_ir::decode_scalar_entry(decoder, cursor, key, remaining))
-            .await
-            .map(State::Scalar);
-    };
+    let path = key.parse::<PathBuf>().ok();
+    let class = path.as_deref().and_then(StateType::from_path);
 
     let state = match class {
-        StateType::Tuple => {
+        Some(StateType::Tuple) => {
             if decoder.peek_kind().await? != de::Kind::Seq {
                 return Err(de::Error::custom("expected a TinyChain state tuple"));
             }
 
             Box::pin(tuple(context, decoder, remaining)).await?
         }
-        StateType::Collection(class) => State::Collection(
+        Some(StateType::Collection(class)) => State::Collection(
             Box::pin(tc_collection::decode_collection(class, context, decoder)).await?,
         ),
-        StateType::Scalar(_) => {
-            return Box::pin(tc_ir::decode_scalar_entry(decoder, cursor, key, remaining))
-                .await
-                .map(State::Scalar);
+        Some(StateType::Scalar(_)) | None => {
+            return Box::pin(tc_ir::decode_scalar_entry(
+                decoder, cursor, key, path, remaining,
+            ))
+            .await
+            .map(State::from);
         }
-        StateType::Object(ObjectType::Class) => {
+        Some(StateType::Object(ObjectType::Class)) => {
             let remaining = descend::<D::Error>(remaining)?;
             let class = Box::pin(ClassDef::decode_with_depth(decoder, remaining)).await?;
             State::from(Object::Class(class))
         }
-        StateType::Object(ObjectType::Instance) => {
+        Some(StateType::Object(ObjectType::Instance)) => {
             Box::pin(instance(context, decoder, descend::<D::Error>(remaining)?)).await?
         }
     };
@@ -221,13 +205,18 @@ async fn members_field<Txn: StorageContext, D: de::Decoder>(
     } else {
         let key = String::from_stream((), decoder).await?;
         decoder.finish_child(&mut cursor).await?;
-        Box::pin(map(context, decoder, cursor, key, remaining)).await?
+        Box::pin(map(
+            context,
+            decoder,
+            cursor,
+            key.parse().map_err(de::Error::custom)?,
+            remaining,
+        ))
+        .await?
     };
 
     decoder.finish_child(sequence).await?;
     if sequence.slot() != de::Slot::End {
-        Box::pin(de::IgnoredAny::from_stream((), decoder)).await?;
-        decoder.finish_child(sequence).await?;
         return Err(de::Error::invalid_length(4, 3));
     }
 

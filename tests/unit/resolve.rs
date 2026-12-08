@@ -6,12 +6,15 @@ use crate::Gateway;
 use crate::state::tests::{TempRoot, TestTxn};
 use super::*;
 
+type SubjectLog = Vec<Option<Arc<State<MockTxn>>>>;
+
 #[derive(Clone)]
 struct MockTxn {
     storage: TestTxn,
     read_only: bool,
     outbound: Arc<Mutex<Vec<Link>>>,
-    subjects: Arc<Mutex<Vec<Option<State<Self>>>>>,
+    subjects: Arc<Mutex<SubjectLog>>,
+    callback_value: Scalar,
 }
 
 impl MockTxn {
@@ -22,6 +25,7 @@ impl MockTxn {
             read_only: false,
             outbound: Arc::default(),
             subjects: Arc::default(),
+            callback_value: Scalar::default(),
         };
 
         (root, txn)
@@ -55,13 +59,13 @@ impl tc_collection::StorageContext for MockTxn {
         txn.storage = txn.storage.subcontext_unique();
         txn
     }
-
-    fn materialized_tensor_bytes(&self) -> usize {
-        self.storage.materialized_tensor_bytes()
-    }
 }
 
 impl Gateway for MockTxn {
+    fn materialized_text_bytes(&self) -> usize {
+        1024
+    }
+
     fn check_write(&self) -> TCResult<()> {
         if self.read_only {
             Err(TCError::unauthorized("read-only execution"))
@@ -70,7 +74,7 @@ impl Gateway for MockTxn {
         }
     }
 
-    async fn resolve_class(&self, _identity: &Link) -> TCResult<crate::ClassDef> {
+    async fn resolve_class(&self, _identity: &Link) -> TCResult<(Arc<crate::ClassDef>, Self)> {
         Err(TCError::not_found("test Class"))
     }
 
@@ -100,11 +104,39 @@ impl OpExecutor for MockTxn {
         &self,
         _definition: OpDef,
         _args: State<Self>,
-        subject: Option<State<Self>>,
-        _declared_by: Option<Link>,
+        subject: Option<std::sync::Arc<State<Self>>>,
     ) -> TCResult<State<Self>> {
         self.subjects.lock().expect("subjects").push(subject);
-        Ok(State::None)
+        Ok(State::from(self.callback_value.clone()))
+    }
+}
+
+#[tokio::test]
+async fn fold_item_cannot_replace_an_accumulator_binding() {
+    let (_root, mut txn) = MockTxn::new();
+    let item: Id = "item".parse().unwrap();
+    let collision = Scalar::Map(Map::from_iter([(item.clone(), Scalar::default())]));
+    txn.callback_value = collision.clone();
+    let op = OpDef::Post(vec![("result".parse().unwrap(), Scalar::default())]);
+    let subject = State::Tuple(vec![State::from(1_u64), State::from(2_u64)]);
+    for (value, expected_calls) in [(collision, 0), (Scalar::Map(Map::new()), 1)] {
+        let params = Map::from_iter([
+            (
+                "item_name".parse().unwrap(),
+                State::from(Value::from("item")),
+            ),
+            ("op".parse().unwrap(), State::Op(op.clone())),
+            ("value".parse().unwrap(), State::from(value)),
+        ]);
+
+        let error = subject
+            .post(&txn, &["fold".parse().unwrap()], params)
+            .await
+            .err()
+            .unwrap();
+
+        assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
+        assert_eq!(txn.subjects.lock().unwrap().len(), expected_calls);
     }
 }
 
@@ -147,13 +179,65 @@ async fn preserves_outbound_transaction_and_concrete_subject() {
         Scalar::default(),
     )));
 
-    resolve_ref(cond, &txn, Some(subject.clone()))
+    let subject = Arc::new(subject);
+    resolve_scalar(cond.into(), &HashMap::new(), &txn, Some(&subject))
         .await
         .expect("nested OpDef");
 
+    let for_each = TCRef::ForEach(Box::new(ForEach::new(
+        Scalar::Tuple(vec![Scalar::from(1_u64), Scalar::from(2_u64)]),
+        OpDef::Post(vec![("result".parse().unwrap(), Scalar::default())]).into(),
+        "item".parse().unwrap(),
+    )));
+
+    resolve_scalar(for_each.into(), &HashMap::new(), &txn, Some(&subject))
+        .await
+        .expect("iteration");
+
     let subjects = txn.subjects.lock().expect("subjects");
-    assert_eq!(subjects.len(), 1);
-    assert!(matches!(subjects[0].as_ref(), Some(State::Scalar(_))));
+    assert_eq!(subjects.len(), 3);
+    assert!(subjects
+        .iter()
+        .all(|recorded| Arc::ptr_eq(recorded.as_ref().unwrap(), &subject)));
+}
+
+#[tokio::test]
+async fn conditions_reject_returned_references_and_qualified_state_links_use_the_gateway() {
+    use tc_value::class::NativeClass;
+
+    let (_root, txn) = MockTxn::new();
+    let reference: tc_ir::IdRef = "$input".parse().unwrap();
+    let values = HashMap::from([(
+        reference.id().clone(),
+        State::from(Scalar::from(TCRef::Id(reference.clone()))),
+    )]);
+
+    let cond = Scalar::from(TCRef::Cond(Box::new(Cond::new(
+        TCRef::Id(reference),
+        Scalar::default(),
+        Scalar::default(),
+    ))));
+
+    let error = resolve_scalar(cond, &values, &txn, None)
+        .await
+        .err()
+        .unwrap();
+
+    assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
+
+    let number = tc_value::ValueType::Number(tc_value::NumberType::Number);
+    let target = Link::new(
+        "https://example.com".parse().unwrap(),
+        number.path().append(pathlink::label("add")),
+    );
+
+    let get = TCRef::Op(OpRef::Get((
+        Subject::Link(target.clone()),
+        Scalar::default(),
+    )));
+
+    resolve_ref(get, &txn, None).await.unwrap();
+    assert_eq!(*txn.outbound.lock().unwrap(), [target]);
 }
 
 #[tokio::test]
@@ -161,29 +245,50 @@ async fn read_only_resolution_rejects_effects_but_allows_calculation_and_literal
     use tc_collection::StorageContext;
     use tc_value::class::NativeClass;
 
+    const FLAG: pathlink::PathLabel =
+        pathlink::path_label(&["lib", "example-devco", "flag", "1.0.0"]);
+
+    const TREE: pathlink::PathLabel =
+        pathlink::path_label(&["service", "example-devco", "tree", "1.0.0"]);
+
     let (_root, mut txn) = MockTxn::new();
     let dtype = tc_value::ValueType::Number(tc_value::NumberType::Number);
     let schema = tc_collection::btree::BTreeSchema::try_from(vec![
         tc_collection::btree::BTreeColumnSchema {
             name: "item".into(),
             dtype,
-            max_size: None,
         },
     ])
     .unwrap();
 
-    let tree = tc_collection::btree::BTree::<MockTxn>::create(
+    let tree = crate::Collection::<MockTxn>::create(
         txn.subcontext_unique().context().await.unwrap(),
-        schema,
+        tc_collection::collection::CollectionSchema::BTree(schema),
     )
     .await
     .unwrap();
 
+    let crate::Collection::BTree(tree) = tree else {
+        unreachable!()
+    };
+
     tree.insert_row(&txn, vec![1u64.into()]).await.unwrap();
-    let subject = State::from(crate::Collection::BTree(Box::new(tree.clone())));
+    let subject = Arc::new(State::from(crate::Collection::BTree(tree.clone())));
+
+    let error = subject
+        .put(
+            &txn,
+            &["insert".parse().unwrap()],
+            Scalar::Tuple(Vec::new()),
+            State::Tuple(vec![State::from(2_u64)]),
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
 
     let values = HashMap::from([
-        ("tree".parse().unwrap(), subject.clone()),
+        ("tree".parse().unwrap(), subject.as_ref().clone()),
         ("number".parse().unwrap(), State::from(Value::from(3u64))),
     ]);
 
@@ -193,11 +298,36 @@ async fn read_only_resolution_rejects_effects_but_allows_calculation_and_literal
             pathlink::PathBuf::new(),
         ),
         &values,
-        Some(&subject),
+        Some(subject.as_ref()),
     )
     .unwrap();
 
     assert!(matches!(target, Target::Borrowed(state, _) if std::ptr::eq(state, &values["number"])));
+    let key = Scalar::from(TCRef::Id("$tree".parse().unwrap()));
+    let value = Scalar::from(TCRef::Op(OpRef::Get((
+        Subject::Link(FLAG.into()),
+        Scalar::default(),
+    ))));
+
+    for target in [
+        "$self/insert".parse().unwrap(),
+        "$tree/insert".parse().unwrap(),
+        Subject::Link(TREE.into()),
+        Subject::Link(Link::new(
+            "https://example.com".parse().unwrap(),
+            tc_collection::TensorType.path(),
+        )),
+    ] {
+        let put = TCRef::Op(OpRef::Put((target, key.clone(), value.clone())));
+        let error = resolve_scalar(put.into(), &values, &txn, Some(&subject))
+            .await
+            .err()
+            .unwrap();
+
+        assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
+        assert!(txn.outbound.lock().unwrap().is_empty());
+    }
+
     txn.read_only = true;
 
     for receiver in [pathlink::label("self"), pathlink::label("tree")] {

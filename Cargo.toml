@@ -16,7 +16,7 @@ safecast = "0.2"
 tc-ir = { path = "../tc-ir" }
 tc-collection = { path = "../tc-collection" }
 tc-error = { path = "../tc-error" }
-tc-value = { path = "../tc-value" }
+tc-value = { path = "../tc-value", features = ["render"] }
 
 [dev-dependencies]
 destream_json = { path = "../deps/destream_json" }

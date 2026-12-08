@@ -6,17 +6,16 @@ service, registry entry, or storage handle.
 
 ## Canonical values
 
-- `ClassBody` contains only the declared parent and prototype.
-- `ClassDef` adds an ordinary identity `Link` and the semantic digest derived
-  from the immutable body.
+- `ClassDef` holds its identity `Link`, declared parent, and prototype. Its
+  semantic digest is derived from the parent and prototype.
 - `Object::Class` and `Object::Instance` are carried by universal `State<Txn>`
   and have symmetric codecs.
 - Decoding recomputes and validates the Class digest before exposing a value.
 
 At an application boundary the host passes the literal key as an ordinary
-identity `Link` and the bare body to `Class::from_definition`. The host resolves
-authority and dependencies and persists the resulting definition. `tc-state`
-owns no application directory, URI taxonomy, or storage.
+identity `Link` and the parent/prototype map to `ClassDef::from_definition`.
+The host resolves authority and dependencies and persists the resulting
+definition. `tc-state` owns no application directory, URI taxonomy, or storage.
 
 ## Member resolution
 

@@ -1,6 +1,7 @@
 //! Transaction-bound access to host resources.
 
 use std::future::Future;
+use std::sync::Arc;
 
 use pathlink::Link;
 use tc_ir::{Map, Scalar};
@@ -17,10 +18,14 @@ pub trait Gateway: tc_collection::StorageContext + Sized + 'static {
     /// Pure POST calculations and fresh literal construction remain available.
     fn check_write(&self) -> tc_error::TCResult<()>;
 
+    /// Return the installed definition and its scope in the same transaction.
     fn resolve_class(
         &self,
         identity: &Link,
-    ) -> impl Future<Output = tc_error::TCResult<ClassDef>> + Send;
+    ) -> impl Future<Output = tc_error::TCResult<(Arc<ClassDef>, Self)>> + Send;
+
+    /// Return the host's byte limit for one rendered string.
+    fn materialized_text_bytes(&self) -> usize;
 
     fn get(
         &self,

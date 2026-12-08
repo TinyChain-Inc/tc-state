@@ -1,19 +1,18 @@
 //! Native public routing for universal state and user-defined objects.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::future::Future;
-use std::marker::PhantomData;
 
-use number_general::{IntType, NumberClass, NumberInstance, UIntType};
-use pathlink::{Link, PathSegment};
+use number_general::{IntType, NumberClass, UIntType};
+use pathlink::PathSegment;
 use safecast::TryCastFrom;
 use tc_ir::{
     DeleteHandler, GetHandler, Handler, Map, OpDef, PostHandler, PutHandler, Route, Scalar,
 };
 use tc_value::Value;
-use tc_value::class::NativeClass;
 
+use super::state::items;
 use super::{ClassDef, ClassInstance, Object, State};
 
 /// Trusted host capability for executing a bound operation definition.
@@ -25,344 +24,8 @@ pub trait OpExecutor: super::Gateway {
         &self,
         definition: OpDef,
         args: State<Self>,
-        subject: Option<State<Self>>,
-        declared_by: Option<Link>,
+        subject: Option<std::sync::Arc<State<Self>>>,
     ) -> impl Future<Output = tc_error::TCResult<State<Self>>> + Send;
-}
-
-/// The sole structural router for TinyChain's built-in `/state` namespace.
-pub struct Static<Txn>(PhantomData<fn() -> Txn>);
-
-impl<Txn> Default for Static<Txn> {
-    fn default() -> Self {
-        Self(PhantomData)
-    }
-}
-
-impl<Txn> Route<State<Txn>> for Static<Txn>
-where
-    Txn: OpExecutor,
-{
-    fn route<'a>(&'a self, path: &[PathSegment]) -> Option<Box<dyn Handler<'a, State<Txn>> + 'a>> {
-        if path_eq(path, &["scalar", "value", "number", "add"]) {
-            Some(Box::new(StaticAdd))
-        } else if path_eq(path, &["scalar", "value", "number", "gt"]) {
-            Some(Box::new(StaticGreater))
-        } else {
-            Reflection::from_segments(path)
-                .map(|reflection| Box::new(Reflect(reflection)) as Box<_>)
-        }
-    }
-}
-
-fn path_eq(path: &[PathSegment], expected: &[&str]) -> bool {
-    path.len() == expected.len()
-        && path
-            .iter()
-            .zip(expected)
-            .all(|(actual, expected)| actual.as_str() == *expected)
-}
-
-struct StaticAdd;
-struct StaticGreater;
-struct Reflect(Reflection);
-
-#[derive(Clone, Copy)]
-enum Reflection {
-    ScalarClass,
-    ScalarRefParts,
-    OpDefForm,
-    OpDefLastId,
-    OpDefScalars,
-}
-
-impl Reflection {
-    fn from_segments(path: &[PathSegment]) -> Option<Self> {
-        match path {
-            path if path_eq(path, &["scalar", "reflect", "class"]) => Some(Self::ScalarClass),
-            path if path_eq(path, &["scalar", "reflect", "ref_parts"]) => {
-                Some(Self::ScalarRefParts)
-            }
-            path if path_eq(path, &["scalar", "op", "reflect", "form"]) => Some(Self::OpDefForm),
-            path if path_eq(path, &["scalar", "op", "reflect", "last_id"]) => {
-                Some(Self::OpDefLastId)
-            }
-            path if path_eq(path, &["scalar", "op", "reflect", "scalars"]) => {
-                Some(Self::OpDefScalars)
-            }
-            _ => None,
-        }
-    }
-
-    fn apply(self, scalar: &Scalar) -> tc_error::TCResult<Scalar> {
-        Ok(match self {
-            Self::ScalarClass => Scalar::Value(Value::Link(match &scalar {
-                Scalar::Value(value) => class_link(value.class().path()),
-                Scalar::Op(op) => class_from_opdef(op),
-                Scalar::Ref(reference) => class_from_tcref(reference),
-                Scalar::Map(_) => class_link(tc_ir::SCALAR_MAP),
-                Scalar::Tuple(_) => class_link(tc_ir::SCALAR_TUPLE),
-            })),
-            Self::ScalarRefParts => Scalar::Tuple(match &scalar {
-                Scalar::Ref(reference) => match reference.as_ref() {
-                    tc_ir::TCRef::Cond(value) => vec![
-                        Scalar::from(value.cond.clone()),
-                        value.then.clone(),
-                        value.or_else.clone(),
-                    ],
-                    tc_ir::TCRef::After(value) => vec![value.when.clone(), value.then.clone()],
-                    tc_ir::TCRef::While(value) => vec![
-                        value.cond.clone(),
-                        value.closure.clone(),
-                        value.state.clone(),
-                    ],
-                    tc_ir::TCRef::ForEach(value) => vec![
-                        value.items.clone(),
-                        value.op.clone(),
-                        Scalar::Value(Value::String(value.item_name.to_string())),
-                    ],
-                    _ => Vec::new(),
-                },
-                _ => Vec::new(),
-            }),
-            Self::OpDefForm => Scalar::Tuple(
-                opdef(scalar)?
-                    .form()
-                    .iter()
-                    .map(|(id, scalar)| {
-                        Scalar::Tuple(vec![
-                            Scalar::Value(Value::String(id.to_string())),
-                            scalar.clone(),
-                        ])
-                    })
-                    .collect(),
-            ),
-            Self::OpDefLastId => Scalar::Value(
-                opdef(scalar)?
-                    .last_id()
-                    .map(|id| Value::String(id.to_string()))
-                    .unwrap_or(Value::None),
-            ),
-            Self::OpDefScalars => Scalar::Tuple(scalar_children(scalar)),
-        })
-    }
-}
-
-fn scalar_children(scalar: &Scalar) -> Vec<Scalar> {
-    match &scalar {
-        Scalar::Value(_) => Vec::new(),
-        Scalar::Map(map) => map.values().cloned().collect(),
-        Scalar::Tuple(tuple) => tuple.clone(),
-        Scalar::Op(op) => op.form().iter().map(|(_, scalar)| scalar.clone()).collect(),
-        Scalar::Ref(reference) => match reference.as_ref() {
-            tc_ir::TCRef::Id(_) => Vec::new(),
-            tc_ir::TCRef::Op(op) => match op {
-                tc_ir::OpRef::Get((_, key)) | tc_ir::OpRef::Delete((_, key)) => vec![key.clone()],
-                tc_ir::OpRef::Put((_, key, value)) => vec![key.clone(), value.clone()],
-                tc_ir::OpRef::Post((_, params)) => params.values().cloned().collect(),
-            },
-            tc_ir::TCRef::Cond(value) => vec![
-                Scalar::from(value.cond.clone()),
-                value.then.clone(),
-                value.or_else.clone(),
-            ],
-            tc_ir::TCRef::After(value) => vec![value.when.clone(), value.then.clone()],
-            tc_ir::TCRef::While(value) => vec![
-                value.cond.clone(),
-                value.closure.clone(),
-                value.state.clone(),
-            ],
-            tc_ir::TCRef::ForEach(value) => vec![value.items.clone(), value.op.clone()],
-        },
-    }
-}
-
-fn opdef(scalar: &Scalar) -> tc_error::TCResult<&OpDef> {
-    match &scalar {
-        Scalar::Op(opdef) => Ok(opdef),
-        _ => Err(tc_error::TCError::bad_request(
-            "expected OpDef scalar parameter",
-        )),
-    }
-}
-
-fn class_link(path: impl Into<pathlink::PathBuf>) -> Link {
-    Link::from(path.into())
-}
-
-fn class_from_opdef(op: &OpDef) -> Link {
-    class_link(match op {
-        OpDef::Get(_) => tc_ir::OPDEF_GET,
-        OpDef::Put(_) => tc_ir::OPDEF_PUT,
-        OpDef::Post(_) => tc_ir::OPDEF_POST,
-        OpDef::Delete(_) => tc_ir::OPDEF_DELETE,
-    })
-}
-
-fn class_from_tcref(reference: &tc_ir::TCRef) -> Link {
-    class_link(match &reference {
-        tc_ir::TCRef::Cond(_) => tc_ir::TCREF_COND,
-        tc_ir::TCRef::After(_) => tc_ir::TCREF_AFTER,
-        tc_ir::TCRef::While(_) => tc_ir::TCREF_WHILE,
-        tc_ir::TCRef::ForEach(_) => tc_ir::TCREF_FOR_EACH,
-        tc_ir::TCRef::Id(_) => tc_ir::SCALAR_REF_PREFIX,
-        tc_ir::TCRef::Op(op) => match op {
-            tc_ir::OpRef::Get(_) => tc_ir::OPREF_GET,
-            tc_ir::OpRef::Put(_) => tc_ir::OPREF_PUT,
-            tc_ir::OpRef::Post(_) => tc_ir::OPREF_POST,
-            tc_ir::OpRef::Delete(_) => tc_ir::OPREF_DELETE,
-        },
-    })
-}
-
-fn reflection_param(params: &Map<Scalar>) -> tc_error::TCResult<Scalar> {
-    let scalar = "scalar".parse::<tc_ir::Id>().expect("static parameter id");
-    let op = "op".parse::<tc_ir::Id>().expect("static parameter id");
-    params
-        .get(&scalar)
-        .or_else(|| params.get(&op))
-        .cloned()
-        .ok_or_else(|| tc_error::TCError::bad_request("missing scalar parameter"))
-}
-
-impl<'a, Txn> Handler<'a, State<Txn>> for StaticAdd
-where
-    Txn: OpExecutor,
-{
-    fn get<'txn>(self: Box<Self>) -> Option<GetHandler<'a, 'txn, State<Txn>>>
-    where
-        'txn: 'a,
-    {
-        Some(Box::new(|_txn, key| {
-            Box::pin(async move {
-                static_number(key, |left, right| left.try_add(right)).map(State::from)
-            })
-        }))
-    }
-
-    fn post<'txn>(self: Box<Self>) -> Option<PostHandler<'a, 'txn, State<Txn>>>
-    where
-        'txn: 'a,
-    {
-        Some(Box::new(|_txn, params| {
-            Box::pin(async move {
-                static_number(Scalar::Map(scalar_map(params)?), |left, right| {
-                    left.try_add(right)
-                })
-                .map(State::from)
-            })
-        }))
-    }
-}
-
-impl<'a, Txn> Handler<'a, State<Txn>> for StaticGreater
-where
-    Txn: OpExecutor,
-{
-    fn get<'txn>(self: Box<Self>) -> Option<GetHandler<'a, 'txn, State<Txn>>>
-    where
-        'txn: 'a,
-    {
-        Some(Box::new(|_txn, key| {
-            Box::pin(async move {
-                static_number(key, |left, right| {
-                    Ok(number_general::Number::from(left > right))
-                })
-                .map(State::from)
-            })
-        }))
-    }
-
-    fn post<'txn>(self: Box<Self>) -> Option<PostHandler<'a, 'txn, State<Txn>>>
-    where
-        'txn: 'a,
-    {
-        Some(Box::new(|_txn, params| {
-            Box::pin(async move {
-                static_number(Scalar::Map(scalar_map(params)?), |left, right| {
-                    Ok(number_general::Number::from(left > right))
-                })
-                .map(State::from)
-            })
-        }))
-    }
-}
-
-impl<'a, Txn> Handler<'a, State<Txn>> for Reflect
-where
-    Txn: OpExecutor,
-{
-    fn post<'txn>(self: Box<Self>) -> Option<PostHandler<'a, 'txn, State<Txn>>>
-    where
-        'txn: 'a,
-    {
-        Some(Box::new(move |_txn, params| {
-            Box::pin(async move {
-                self.0
-                    .apply(&reflection_param(&scalar_map(params)?)?)
-                    .map(State::from)
-            })
-        }))
-    }
-}
-
-fn scalar_map<Txn: tc_collection::StorageContext>(
-    params: Map<State<Txn>>,
-) -> tc_error::TCResult<Map<Scalar>> {
-    params
-        .into_iter()
-        .map(|(id, state)| scalar_from_state(state).map(|scalar| (id, scalar)))
-        .collect()
-}
-
-fn static_number(
-    input: Scalar,
-    apply: impl FnOnce(
-        number_general::Number,
-        number_general::Number,
-    ) -> Result<number_general::Number, number_general::Error>,
-) -> tc_error::TCResult<Scalar> {
-    let params = match input {
-        Scalar::Map(params) => params,
-        Scalar::Tuple(items) if items.len() == 2 => [
-            ("l".parse().expect("static id"), items[0].clone()),
-            ("r".parse().expect("static id"), items[1].clone()),
-        ]
-        .into_iter()
-        .collect(),
-        _ => {
-            return Err(tc_error::TCError::bad_request(
-                "expected numeric parameters",
-            ));
-        }
-    };
-
-    let left = number_param(&params, "l")?;
-    let right = number_param(&params, "r")?;
-    Ok(Scalar::from(Value::Number(
-        apply(left, right).map_err(tc_error::TCError::bad_request)?,
-    )))
-}
-
-fn scalar_from_state<Txn: tc_collection::StorageContext>(
-    state: State<Txn>,
-) -> tc_error::TCResult<Scalar> {
-    Scalar::try_cast_from(state, |_| {
-        tc_error::TCError::bad_request("expected a scalar state request")
-    })
-}
-
-fn number_param(params: &Map<Scalar>, name: &str) -> tc_error::TCResult<number_general::Number> {
-    let id: tc_ir::Id = name.parse().expect("static parameter id");
-    let scalar = params
-        .get(&id)
-        .ok_or_else(|| tc_error::TCError::bad_request(format!("missing {name} parameter")))?;
-
-    match scalar {
-        Scalar::Value(value) => number_general::Number::opt_cast_from(value),
-        _ => None,
-    }
-    .ok_or_else(|| tc_error::TCError::bad_request(format!("expected {name} to be a number")))
 }
 
 impl<'a, Txn> Handler<'a, State<Txn>> for &'a ClassDef
@@ -376,7 +39,9 @@ where
         Some(Box::new(move |_txn, parent| {
             Box::pin(async move {
                 let instance = ClassInstance::new(State::from(parent), (*self).clone(), Map::new());
-                Ok(State::Object(Box::new(Object::Instance(instance))))
+                let state = State::from(Object::Instance(instance));
+                state.check_depth()?;
+                Ok(state)
             })
         }))
     }
@@ -388,7 +53,9 @@ where
         Some(Box::new(move |_txn, members| {
             Box::pin(async move {
                 let instance = ClassInstance::new(State::default(), (*self).clone(), members);
-                Ok(State::Object(Box::new(Object::Instance(instance))))
+                let state = State::from(Object::Instance(instance));
+                state.check_depth()?;
+                Ok(state)
             })
         }))
     }
@@ -428,20 +95,19 @@ where
     };
 
     Some(Box::new(InstanceHandler {
-        instance: instance.clone(),
+        instance,
         path: path.to_vec(),
     }))
 }
 
-struct InstanceHandler<Txn: OpExecutor> {
-    instance: ClassInstance<Txn>,
+struct InstanceHandler<'a, Txn: OpExecutor> {
+    instance: &'a ClassInstance<Txn>,
     path: Vec<PathSegment>,
 }
 
 enum OwnedMember<Txn: tc_collection::StorageContext> {
-    Instance,
     State(State<Txn>),
-    Method(Link, OpDef),
+    Method(Txn, OpDef),
     Parent,
 }
 
@@ -450,78 +116,71 @@ async fn instance_member<Txn: OpExecutor>(
     txn: &Txn,
     name: &tc_ir::Id,
 ) -> tc_error::TCResult<OwnedMember<Txn>> {
-    let mut classes = BTreeMap::new();
-    let mut class = instance.class();
-    let mut visited = std::collections::BTreeSet::from([class.identity().clone()]);
-    for _ in 0..super::MAX_INHERITANCE_DEPTH {
-        let super::ClassParent::Class(parent) = class.parent() else {
-            break;
-        };
-
-        if !visited.insert(parent.clone()) {
-            return Err(tc_error::TCError::bad_request("Class inheritance cycle"));
-        }
-
-        let parent = txn.resolve_class(parent).await?;
-        class = classes.entry(parent.identity().clone()).or_insert(parent);
-    }
-
-    if matches!(class.parent(), super::ClassParent::Class(_)) {
+    let (mut class, mut scope) = txn.resolve_class(instance.class().identity()).await?;
+    if class.digest() != instance.class().digest() {
         return Err(tc_error::TCError::bad_request(
-            "Class inheritance depth exceeded",
+            super::ClassError::DefinitionDigestMismatch,
         ));
     }
 
-    let member = match instance.resolve_member(name, &classes, |_, _, _| None) {
-        Ok(super::ResolvedMember::State { .. }) => OwnedMember::Instance,
-        Ok(super::ResolvedMember::Scalar { value, .. }) => {
-            OwnedMember::State(State::from(value.clone()))
-        }
-        Ok(super::ResolvedMember::BoundMethod {
-            declared_by,
-            definition,
-            ..
-        }) => OwnedMember::Method(declared_by.clone(), definition.clone()),
-        Err(super::ClassError::MissingMember { .. }) => OwnedMember::Parent,
-        Err(error) => return Err(tc_error::TCError::bad_request(error)),
-    };
+    let mut ancestry = super::class::Ancestry::default();
+    loop {
+        ancestry
+            .visit(class.identity())
+            .map_err(tc_error::TCError::bad_request)?;
 
-    Ok(member)
+        if let Some(value) = class.prototype().get(name) {
+            return Ok(match value {
+                Scalar::Op(definition) => OwnedMember::Method(scope, definition.clone()),
+                value => OwnedMember::State(State::from(value.clone())),
+            });
+        }
+
+        let Some(superclass) = class.user_defined_superclass() else {
+            return Ok(OwnedMember::Parent);
+        };
+
+        ancestry
+            .check_next(superclass)
+            .map_err(tc_error::TCError::bad_request)?;
+
+        (class, scope) = txn.resolve_class(superclass).await?;
+    }
 }
 
 // Structural selection owns no execution policy. Native leaves retain their
 // concrete routes, and bound methods retain their original subject and origin.
-enum Selected<Txn: tc_collection::StorageContext> {
-    Native(State<Txn>, Vec<PathSegment>, String),
-    Member(State<Txn>, String),
-    Method(Box<BoundMethod<Txn>>, String),
+enum Selected<'a, Txn: tc_collection::StorageContext> {
+    Native(Cow<'a, State<Txn>>, Vec<PathSegment>, String),
+    Member(Cow<'a, State<Txn>>, String),
+    Method(Box<dyn Handler<'a, State<Txn>> + 'a>, String),
 }
 
-impl<Txn: OpExecutor> InstanceHandler<Txn> {
-    async fn select(self, txn: &Txn, observe_member: bool) -> tc_error::TCResult<Selected<Txn>> {
-        let mut state = State::from(Object::Instance(self.instance));
+impl<'a, Txn: OpExecutor> InstanceHandler<'a, Txn> {
+    async fn select(
+        self,
+        txn: &Txn,
+        observe_member: bool,
+    ) -> tc_error::TCResult<Selected<'a, Txn>> {
+        let mut state = None;
         let mut path = self.path.as_slice();
         // Public routing preserves this path while Maps transparently consume
         // segments; an Instance delegation starts a new diagnostic boundary.
         let mut diagnostic = path;
         loop {
-            match structural_step(&state, path) {
-                StructuralStep::Parent(_) => state = take_parent(state),
-                StructuralStep::Child(_) => {
-                    state = take_member(state, path[0].as_str());
+            let step = state.map_or(StructuralStep::Instance(self.instance), |state| {
+                structural_step(state, path)
+            });
+
+            match step {
+                StructuralStep::Parent(parent) => state = Some(parent),
+                StructuralStep::Child(member) => {
+                    state = Some(member);
                     path = &path[1..];
                 }
                 StructuralStep::Member(member) => {
-                    return Ok(Selected::Member(member.clone(), path_string(diagnostic)));
-                }
-                StructuralStep::Method(definition) => {
-                    if path.len() != 1 {
-                        return Err(tc_error::TCError::not_found(path_string(diagnostic)));
-                    }
-
-                    let definition = definition.clone();
-                    return Ok(Selected::Method(
-                        Box::new(BoundMethod::new(state, definition)),
+                    return Ok(Selected::Member(
+                        Cow::Borrowed(member),
                         path_string(diagnostic),
                     ));
                 }
@@ -531,37 +190,46 @@ impl<Txn: OpExecutor> InstanceHandler<Txn> {
                         .parse::<tc_ir::Id>()
                         .map_err(tc_error::TCError::bad_request)?;
 
+                    if let Some(member) = instance.members().get(&name) {
+                        path = &path[1..];
+                        diagnostic = path;
+                        if observe_member && observes_member(member, path) {
+                            return Ok(Selected::Member(Cow::Borrowed(member), String::new()));
+                        }
+
+                        state = Some(member);
+                        continue;
+                    }
+
                     match instance_member(instance, txn, &name).await? {
                         OwnedMember::Parent => {
                             diagnostic = path;
-                            state = take_parent(state);
-                        }
-                        OwnedMember::Instance => {
-                            state = take_member(state, name.as_str());
-                            path = &path[1..];
-                            diagnostic = path;
-                            if path.is_empty() && observe_member {
-                                return Ok(Selected::Member(state, String::new()));
-                            }
+                            state = Some(instance.parent());
                         }
                         OwnedMember::State(member) => {
-                            state = member;
                             path = &path[1..];
-                            diagnostic = path;
                             if path.is_empty() && observe_member {
-                                return Ok(Selected::Member(state, String::new()));
+                                return Ok(Selected::Member(Cow::Owned(member), String::new()));
                             }
+
+                            return Ok(Selected::Native(
+                                Cow::Owned(member),
+                                path.to_vec(),
+                                path_string(path),
+                            ));
                         }
-                        OwnedMember::Method(declared_by, definition) => {
+                        OwnedMember::Method(scope, definition) => {
                             if path.len() != 1 {
                                 return Err(tc_error::TCError::not_found(path_string(path)));
                             }
 
                             return Ok(Selected::Method(
                                 Box::new(BoundMethod {
-                                    subject: state,
-                                    definition,
-                                    declared_by: Some(declared_by),
+                                    subject: move || {
+                                        State::from(Object::Instance(instance.clone()))
+                                    },
+                                    definition: Cow::Owned(definition),
+                                    scope: Some(scope),
                                 }),
                                 "Class method".into(),
                             ));
@@ -570,7 +238,7 @@ impl<Txn: OpExecutor> InstanceHandler<Txn> {
                 }
                 StructuralStep::Native => {
                     return Ok(Selected::Native(
-                        state,
+                        Cow::Borrowed(state.expect("selected native owner")),
                         path.to_vec(),
                         path_string(diagnostic),
                     ));
@@ -581,7 +249,7 @@ impl<Txn: OpExecutor> InstanceHandler<Txn> {
 
     async fn get(self, txn: &Txn, key: Scalar) -> tc_error::TCResult<State<Txn>> {
         match self.select(txn, true).await? {
-            Selected::Member(state, _) => Ok(state),
+            Selected::Member(state, _) => Ok(state.into_owned()),
             Selected::Native(state, path, diagnostic) => {
                 let handler = state
                     .route(&path)
@@ -685,35 +353,7 @@ impl<Txn: OpExecutor> InstanceHandler<Txn> {
     }
 }
 
-fn take_parent<Txn: tc_collection::StorageContext>(state: State<Txn>) -> State<Txn> {
-    let State::Object(object) = state else {
-        unreachable!("selected instance")
-    };
-
-    let Object::Instance(instance) = *object else {
-        unreachable!("selected instance")
-    };
-
-    instance.into_parts().0
-}
-
-fn take_member<Txn: tc_collection::StorageContext>(state: State<Txn>, name: &str) -> State<Txn> {
-    let mut members = match state {
-        State::Map(members) => members,
-        State::Object(object) => {
-            let Object::Instance(instance) = *object else {
-                unreachable!("selected instance")
-            };
-
-            instance.into_parts().2
-        }
-        _ => unreachable!("selected member owner"),
-    };
-
-    members.remove(name).expect("selected member")
-}
-
-impl<'a, Txn: OpExecutor> Handler<'a, State<Txn>> for InstanceHandler<Txn> {
+impl<'a, Txn: OpExecutor> Handler<'a, State<Txn>> for InstanceHandler<'a, Txn> {
     fn get<'txn>(self: Box<Self>) -> Option<GetHandler<'a, 'txn, State<Txn>>>
     where
         'txn: 'a,
@@ -761,9 +401,15 @@ enum StructuralStep<'a, Txn: tc_collection::StorageContext> {
     Parent(&'a State<Txn>),
     Child(&'a State<Txn>),
     Member(&'a State<Txn>),
-    Method(&'a OpDef),
     Instance(&'a ClassInstance<Txn>),
     Native,
+}
+
+fn observes_member<Txn: tc_collection::StorageContext>(
+    member: &State<Txn>,
+    suffix: &[PathSegment],
+) -> bool {
+    suffix.is_empty() && !matches!(member, State::Chain(_) | State::Collection(_))
 }
 
 fn structural_step<'a, Txn: tc_collection::StorageContext>(
@@ -787,11 +433,7 @@ fn structural_step<'a, Txn: tc_collection::StorageContext>(
                 return StructuralStep::Native;
             };
 
-            if let State::Scalar(Scalar::Op(definition)) = member {
-                return StructuralStep::Method(definition);
-            }
-
-            if suffix.is_empty() && !matches!(&member, State::Chain(_) | State::Collection(_)) {
+            if observes_member(member, suffix) {
                 StructuralStep::Member(member)
             } else {
                 StructuralStep::Child(member)
@@ -816,13 +458,7 @@ where
                     remaining = &remaining[1..];
                 }
                 StructuralStep::Member(member) => {
-                    return Some(Box::new(MemberValue(member.clone())));
-                }
-                StructuralStep::Method(definition) => {
-                    return (remaining.len() == 1).then(|| {
-                        Box::new(BoundMethod::new(state.clone(), definition.clone()))
-                            as Box<dyn Handler<'a, State<Txn>>>
-                    });
+                    return Some(Box::new(MemberValue(move || member.clone())));
                 }
                 StructuralStep::Instance(instance) => return route_instance(instance, remaining),
                 StructuralStep::Native => {
@@ -833,17 +469,16 @@ where
                             Object::Class(class) => class.route(remaining),
                             Object::Instance(_) => unreachable!("instance selected above"),
                         },
-                        State::None => None,
-                        State::Scalar(scalar) => match &scalar {
-                            Scalar::Tuple(_) => TupleRoute(state).handler(remaining),
-                            Scalar::Map(_) => MapRoute(state).handler(remaining),
-                            Scalar::Value(value) => match &value {
-                                Value::Number(_) => NumberRoute(state).handler(remaining),
-                                Value::String(_) => StringRoute(state).handler(remaining),
-                                _ => ValueRoute(state).handler(remaining),
-                            },
-                            _ => None,
+                        State::Value(value) => match (value, remaining) {
+                            (Value::String(text), [method]) if method.as_str() == "concat" => {
+                                Some(Box::new(StringConcat(text)))
+                            }
+                            (Value::String(text), [method]) if method.as_str() == "render" => {
+                                Some(Box::new(Render(text)))
+                            }
+                            _ => value.route(remaining),
                         },
+                        State::Op(_) | State::Ref(_) => None,
                         State::Map(_) => MapRoute(state).handler(remaining),
                         State::Tuple(_) => TupleRoute(state).handler(remaining),
                     };
@@ -859,14 +494,20 @@ macro_rules! route_handler {
     };
 }
 
-struct MemberValue<Txn: tc_collection::StorageContext>(State<Txn>);
+struct MemberValue<F>(F);
 
-impl<'a, Txn: OpExecutor> Handler<'a, State<Txn>> for MemberValue<Txn> {
+impl<'a, Txn, F> Handler<'a, State<Txn>> for MemberValue<F>
+where
+    Txn: OpExecutor,
+    F: FnOnce() -> State<Txn> + Send + 'a,
+{
     fn get<'txn>(self: Box<Self>) -> Option<GetHandler<'a, 'txn, State<Txn>>>
     where
         'txn: 'a,
     {
-        Some(Box::new(move |_, _| Box::pin(async move { Ok(self.0) })))
+        Some(Box::new(move |_, _| {
+            Box::pin(async move { Ok((self.0)()) })
+        }))
     }
 }
 
@@ -875,67 +516,69 @@ impl<'a, Txn: OpExecutor> Handler<'a, State<Txn>> for MemberValue<Txn> {
 /// other references remain literal values. Native map observations keep their
 /// own value-returning semantics.
 pub fn route_scalar<'a, Txn: OpExecutor>(
-    scalar: &Scalar,
-    subject: impl FnOnce() -> State<Txn>,
+    scalar: &'a Scalar,
+    subject: impl FnOnce() -> State<Txn> + Send + 'a,
 ) -> Box<dyn Handler<'a, State<Txn>> + 'a> {
-    match scalar.clone() {
-        Scalar::Op(definition) => Box::new(BoundMethod::new(subject(), definition)),
-        Scalar::Ref(reference) => match *reference {
+    match scalar {
+        Scalar::Op(definition) => Box::new(BoundMethod {
+            subject,
+            definition: Cow::Borrowed(definition),
+            scope: None,
+        }),
+        Scalar::Ref(reference) => match reference.as_ref() {
             tc_ir::TCRef::Op(op) => Box::new(RefHandler(op)),
-            reference => Box::new(MemberValue(State::from(Scalar::from(reference)))),
+            _ => Box::new(MemberValue(move || State::from(scalar.clone()))),
         },
-        value => Box::new(MemberValue(State::from(value))),
+        value => Box::new(MemberValue(move || State::from(value.clone()))),
     }
 }
 
-struct RefHandler(tc_ir::OpRef);
+struct RefHandler<'a>(&'a tc_ir::OpRef);
 
-impl<'a, Txn: OpExecutor> Handler<'a, State<Txn>> for RefHandler {
+impl<'a, Txn: OpExecutor> Handler<'a, State<Txn>> for RefHandler<'a> {
     fn get<'txn>(self: Box<Self>) -> Option<GetHandler<'a, 'txn, State<Txn>>>
     where
         'txn: 'a,
     {
         Some(Box::new(move |txn, _key| {
-            Box::pin(super::resolve_ref(tc_ir::TCRef::Op(self.0), txn, None))
+            Box::pin(async move {
+                super::resolve_ref(tc_ir::TCRef::Op(self.0.clone()), txn, None).await
+            })
         }))
     }
 }
 
 /// An immutable operation definition bound to its native `$self` value.
-#[derive(Clone)]
-pub struct BoundMethod<Txn: tc_collection::StorageContext> {
-    subject: State<Txn>,
-    definition: OpDef,
-    declared_by: Option<Link>,
+struct BoundMethod<'a, Txn, F> {
+    subject: F,
+    definition: Cow<'a, OpDef>,
+    scope: Option<Txn>,
 }
 
-impl<Txn: tc_collection::StorageContext> BoundMethod<Txn> {
-    pub fn new(subject: State<Txn>, definition: OpDef) -> Self {
-        Self {
-            subject,
-            definition,
-            declared_by: None,
-        }
+impl<Txn: OpExecutor, F: FnOnce() -> State<Txn>> BoundMethod<'_, Txn, F> {
+    async fn invoke(self, txn: &Txn, args: State<Txn>) -> tc_error::TCResult<State<Txn>> {
+        let subject = std::sync::Arc::new((self.subject)());
+        self.scope
+            .as_ref()
+            .unwrap_or(txn)
+            .execute_op(self.definition.into_owned(), args, Some(subject))
+            .await
     }
 }
 
-impl<'a, Txn: OpExecutor> Handler<'a, State<Txn>> for BoundMethod<Txn> {
+impl<'a, Txn, F> Handler<'a, State<Txn>> for BoundMethod<'a, Txn, F>
+where
+    Txn: OpExecutor,
+    F: FnOnce() -> State<Txn> + Send + 'a,
+{
     fn get<'txn>(self: Box<Self>) -> Option<GetHandler<'a, 'txn, State<Txn>>>
     where
         'txn: 'a,
     {
-        matches!(self.definition, OpDef::Get(_)).then(|| {
+        matches!(self.definition.as_ref(), OpDef::Get(_)).then(|| {
             Box::new(move |txn, key| {
-                Box::pin(async move {
-                    OpExecutor::execute_op(
-                        txn,
-                        self.definition,
-                        State::from(key),
-                        Some(self.subject),
-                        self.declared_by,
-                    )
-                    .await
-                }) as tc_ir::HandlerFuture<'a, State<Txn>>
+                Box::pin((*self).invoke(txn, State::from(key)))
+                    as tc_ir::HandlerFuture<'a, State<Txn>>
             }) as GetHandler<'a, 'txn, State<Txn>>
         })
     }
@@ -944,18 +587,13 @@ impl<'a, Txn: OpExecutor> Handler<'a, State<Txn>> for BoundMethod<Txn> {
     where
         'txn: 'a,
     {
-        matches!(self.definition, OpDef::Put(_)).then(|| {
+        matches!(self.definition.as_ref(), OpDef::Put(_)).then(|| {
             Box::new(move |txn, key, value| {
                 Box::pin(async move {
-                    OpExecutor::execute_op(
-                        txn,
-                        self.definition,
-                        State::Tuple(vec![State::from(key), value]),
-                        Some(self.subject),
-                        self.declared_by,
-                    )
-                    .await
-                    .map(|_| ())
+                    (*self)
+                        .invoke(txn, State::Tuple(vec![State::from(key), value]))
+                        .await
+                        .map(|_| ())
                 }) as tc_ir::HandlerFuture<'a, ()>
             }) as PutHandler<'a, 'txn, State<Txn>>
         })
@@ -965,18 +603,10 @@ impl<'a, Txn: OpExecutor> Handler<'a, State<Txn>> for BoundMethod<Txn> {
     where
         'txn: 'a,
     {
-        matches!(self.definition, OpDef::Post(_)).then(|| {
+        matches!(self.definition.as_ref(), OpDef::Post(_)).then(|| {
             Box::new(move |txn, params| {
-                Box::pin(async move {
-                    OpExecutor::execute_op(
-                        txn,
-                        self.definition,
-                        State::Map(params),
-                        Some(self.subject),
-                        self.declared_by,
-                    )
-                    .await
-                }) as tc_ir::HandlerFuture<'a, State<Txn>>
+                Box::pin((*self).invoke(txn, State::Map(params)))
+                    as tc_ir::HandlerFuture<'a, State<Txn>>
             }) as PostHandler<'a, 'txn, State<Txn>>
         })
     }
@@ -985,65 +615,17 @@ impl<'a, Txn: OpExecutor> Handler<'a, State<Txn>> for BoundMethod<Txn> {
     where
         'txn: 'a,
     {
-        matches!(self.definition, OpDef::Delete(_)).then(|| {
+        matches!(self.definition.as_ref(), OpDef::Delete(_)).then(|| {
             Box::new(move |txn, key| {
-                Box::pin(async move {
-                    OpExecutor::execute_op(
-                        txn,
-                        self.definition,
-                        State::from(key),
-                        Some(self.subject),
-                        self.declared_by,
-                    )
-                    .await
-                    .map(|_| ())
-                }) as tc_ir::HandlerFuture<'a, ()>
+                Box::pin(async move { (*self).invoke(txn, State::from(key)).await.map(|_| ()) })
+                    as tc_ir::HandlerFuture<'a, ()>
             }) as DeleteHandler<'a, 'txn, State<Txn>>
         })
     }
 }
 
-struct ValueRoute<'a, Txn: tc_collection::StorageContext>(&'a State<Txn>);
-struct NumberRoute<'a, Txn: tc_collection::StorageContext>(&'a State<Txn>);
-struct StringRoute<'a, Txn: tc_collection::StorageContext>(&'a State<Txn>);
 struct TupleRoute<'a, Txn: tc_collection::StorageContext>(&'a State<Txn>);
 struct MapRoute<'a, Txn: tc_collection::StorageContext>(&'a State<Txn>);
-
-impl<'a, Txn: OpExecutor> ValueRoute<'a, Txn> {
-    fn handler(self, path: &[PathSegment]) -> Option<Box<dyn Handler<'a, State<Txn>> + 'a>> {
-        let [method] = path else { return None };
-        match method.as_str() {
-            "eq" => route_handler!(Equal, self.0),
-            _ => None,
-        }
-    }
-}
-
-impl<'a, Txn: OpExecutor> NumberRoute<'a, Txn> {
-    fn handler(self, path: &[PathSegment]) -> Option<Box<dyn Handler<'a, State<Txn>> + 'a>> {
-        let [method] = path else { return None };
-        match method.as_str() {
-            "add" => route_handler!(Add, self.0),
-            "gt" => route_handler!(Greater, self.0),
-            "and" => route_handler!(And, self.0),
-            "or" => route_handler!(Or, self.0),
-            "xor" => route_handler!(Xor, self.0),
-            "not" => route_handler!(Not, self.0),
-            _ => ValueRoute(self.0).handler(path),
-        }
-    }
-}
-
-impl<'a, Txn: OpExecutor> StringRoute<'a, Txn> {
-    fn handler(self, path: &[PathSegment]) -> Option<Box<dyn Handler<'a, State<Txn>> + 'a>> {
-        let [method] = path else { return None };
-        match method.as_str() {
-            "concat" => route_handler!(Concat, self.0),
-            "render" => route_handler!(Render, self.0),
-            _ => ValueRoute(self.0).handler(path),
-        }
-    }
-}
 
 impl<'a, Txn: OpExecutor> MapRoute<'a, Txn> {
     fn handler(self, path: &[PathSegment]) -> Option<Box<dyn Handler<'a, State<Txn>> + 'a>> {
@@ -1090,20 +672,6 @@ macro_rules! native_handler {
     };
 }
 
-native_handler!(Add, add);
-
-native_handler!(Greater, greater);
-
-native_handler!(Equal, equal);
-
-native_handler!(And, and);
-
-native_handler!(Or, or);
-
-native_handler!(Xor, xor);
-
-native_handler!(Not, not);
-
 native_handler!(Length, length);
 
 native_handler!(Head, head);
@@ -1114,74 +682,9 @@ native_handler!(Slice, slice);
 
 native_handler!(Concat, concat);
 
-native_handler!(Render, render);
-
 native_handler!(Lookup, get);
 
 native_handler!(Fold, fold);
-
-async fn add<Txn: OpExecutor>(
-    subject: &State<Txn>,
-    _: &Txn,
-    mut params: Map<State<Txn>>,
-) -> tc_error::TCResult<State<Txn>> {
-    Ok(State::from(Value::Number(
-        number(subject, "subject")?
-            .try_add(number(&take(&mut params, "r")?, "r")?)
-            .map_err(tc_error::TCError::bad_request)?,
-    )))
-}
-
-async fn greater<Txn: OpExecutor>(
-    subject: &State<Txn>,
-    _: &Txn,
-    mut params: Map<State<Txn>>,
-) -> tc_error::TCResult<State<Txn>> {
-    Ok(State::from(Value::Number(number_general::Number::from(
-        number(subject, "subject")? > number(&take(&mut params, "r")?, "r")?,
-    ))))
-}
-
-async fn equal<Txn: OpExecutor>(
-    subject: &State<Txn>,
-    _: &Txn,
-    mut params: Map<State<Txn>>,
-) -> tc_error::TCResult<State<Txn>> {
-    let left = value(subject, "subject")?;
-    let right = take(&mut params, "r")?;
-    let right = value(&right, "r")?;
-    let equal = left == right;
-    Ok(State::from(Value::Number(number_general::Number::from(
-        equal,
-    ))))
-}
-
-macro_rules! boolean {
-    ($name:ident, $op:tt) => {
-        async fn $name<Txn: OpExecutor>(subject: &State<Txn>, _: &Txn, mut params: Map<State<Txn>>) -> tc_error::TCResult<State<Txn>> {
-            let zero = number_general::Number::from(0);
-            let left = number(subject, "subject")? != zero;
-            let right = number(&take(&mut params, "r")?, "r")? != zero;
-            Ok(State::from(Value::Number(number_general::Number::from(left $op right))))
-        }
-    };
-}
-
-boolean!(and, &&);
-
-boolean!(or, ||);
-
-boolean!(xor, ^);
-
-async fn not<Txn: OpExecutor>(
-    subject: &State<Txn>,
-    _: &Txn,
-    _: Map<State<Txn>>,
-) -> tc_error::TCResult<State<Txn>> {
-    Ok(State::from(Value::Number(number_general::Number::from(
-        number(subject, "subject")? == number_general::Number::from(0),
-    ))))
-}
 
 async fn length<Txn: OpExecutor>(
     subject: &State<Txn>,
@@ -1192,8 +695,6 @@ async fn length<Txn: OpExecutor>(
         match subject {
             State::Tuple(items) => items.len(),
             State::Map(items) => items.len(),
-            State::Scalar(Scalar::Tuple(items)) => items.len(),
-            State::Scalar(Scalar::Map(items)) => items.len(),
             _ => {
                 return Err(tc_error::TCError::bad_request(
                     "expected tuple or map for len",
@@ -1208,8 +709,7 @@ async fn head<Txn: OpExecutor>(
     _: &Txn,
     _: Map<State<Txn>>,
 ) -> tc_error::TCResult<State<Txn>> {
-    items(subject.clone(), "head")?
-        .into_iter()
+    items(Cow::Borrowed(subject), "head")?
         .next()
         .ok_or_else(|| tc_error::TCError::bad_request("cannot take head of empty tuple"))
 }
@@ -1220,10 +720,7 @@ async fn tail<Txn: OpExecutor>(
     _: Map<State<Txn>>,
 ) -> tc_error::TCResult<State<Txn>> {
     Ok(State::Tuple(
-        items(subject.clone(), "tail")?
-            .into_iter()
-            .skip(1)
-            .collect(),
+        items(Cow::Borrowed(subject), "tail")?.skip(1).collect(),
     ))
 }
 
@@ -1232,7 +729,7 @@ async fn slice<Txn: OpExecutor>(
     _: &Txn,
     mut params: Map<State<Txn>>,
 ) -> tc_error::TCResult<State<Txn>> {
-    let items = items(subject.clone(), "slice")?;
+    let items = items(Cow::Borrowed(subject), "slice")?;
     let len = items.len() as i64;
     let mut start = i64::from(
         IntType::I64
@@ -1271,37 +768,62 @@ async fn concat<Txn: OpExecutor>(
     mut params: Map<State<Txn>>,
 ) -> tc_error::TCResult<State<Txn>> {
     let right = take(&mut params, "r")?;
-    if let Some(left) = string(subject) {
-        let right = string(&right)
-            .ok_or_else(|| tc_error::TCError::bad_request("expected string concat parameter r"))?;
-
-        return Ok(State::from(Value::String(format!("{left}{right}"))));
-    }
-
-    let mut left = items(subject.clone(), "concat")?;
-    left.extend(items(right, "concat")?);
+    let mut left = items(Cow::Borrowed(subject), "concat")?.collect::<Vec<_>>();
+    left.extend(items(Cow::Owned(right), "concat")?);
     Ok(State::Tuple(left))
 }
 
-async fn render<Txn: OpExecutor>(
-    subject: &State<Txn>,
-    _: &Txn,
-    params: Map<State<Txn>>,
-) -> tc_error::TCResult<State<Txn>> {
-    let mut rendered = string(subject)
-        .ok_or_else(|| tc_error::TCError::bad_request("expected a string template"))?
-        .to_string();
+struct StringConcat<'a>(&'a str);
 
-    for (key, state) in params {
-        let replacement =
-            Cow::<str>::opt_cast_from(value(&state, key.as_str())?).ok_or_else(|| {
-                tc_error::TCError::bad_request("cannot render this value as a string parameter")
-            })?;
+impl<'a, Txn: OpExecutor> Handler<'a, State<Txn>> for StringConcat<'a> {
+    fn post<'txn>(self: Box<Self>) -> Option<PostHandler<'a, 'txn, State<Txn>>>
+    where
+        'txn: 'a,
+    {
+        Some(Box::new(move |txn, mut params| {
+            Box::pin(async move {
+                let right = take(&mut params, "r")?;
+                let right = string(&right).ok_or_else(|| {
+                    tc_error::TCError::bad_request("expected string concat parameter r")
+                })?;
+                let limit = txn.materialized_text_bytes();
+                if self
+                    .0
+                    .len()
+                    .checked_add(right.len())
+                    .is_none_or(|len| len > limit)
+                {
+                    return Err(tc_error::TCError::bad_request(format!(
+                        "concatenated text exceeds {limit} bytes"
+                    )));
+                }
 
-        rendered = rendered.replace(&format!("{{{{{}}}}}", key.as_str()), &replacement);
+                Ok(State::from(Value::String([self.0, right].concat())))
+            })
+        }))
     }
+}
 
-    Ok(State::from(Value::String(rendered)))
+struct Render<'a>(&'a str);
+
+impl<'a, Txn: OpExecutor> Handler<'a, State<Txn>> for Render<'a> {
+    fn post<'txn>(self: Box<Self>) -> Option<PostHandler<'a, 'txn, State<Txn>>>
+    where
+        'txn: 'a,
+    {
+        Some(Box::new(move |txn, params| {
+            Box::pin(async move {
+                let params = params
+                    .iter()
+                    .map(|(key, state)| Ok((key, value(state, key.as_str())?)))
+                    .collect::<tc_error::TCResult<Vec<_>>>()?;
+
+                tc_value::string::render(self.0, params, txn.materialized_text_bytes())
+                    .map(|rendered| State::from(Value::String(rendered)))
+                    .map_err(tc_error::TCError::bad_request)
+            })
+        }))
+    }
 }
 
 async fn get<Txn: OpExecutor>(
@@ -1327,16 +849,31 @@ async fn fold<Txn: OpExecutor>(
 
     let op_state = take(&mut params, "op")?;
     let op = match op_state {
-        State::Scalar(Scalar::Op(op)) => op,
+        State::Op(op) => op,
         _ => return Err(tc_error::TCError::bad_request("expected op to be an OpDef")),
     };
 
     let mut state = take(&mut params, "value")?;
-    for item in items(subject.clone(), "fold")? {
+    let receiver = std::sync::Arc::new(subject.clone());
+    for item in items(Cow::Borrowed(subject), "fold")? {
         let mut call = state_params(state)?;
-        call.insert(item_name.clone(), item);
+        match call.entry(item_name.clone()) {
+            Entry::Vacant(entry) => {
+                entry.insert(item);
+            }
+            Entry::Occupied(_) => {
+                return Err(tc_error::TCError::bad_request(format!(
+                    "fold item binding ${item_name} conflicts with an accumulator key"
+                )));
+            }
+        }
+
         state = txn
-            .execute_op(op.clone(), State::Map(call), Some(subject.clone()), None)
+            .execute_op(
+                op.clone(),
+                State::Map(call),
+                Some(std::sync::Arc::clone(&receiver)),
+            )
             .await?;
     }
 
@@ -1348,7 +885,7 @@ fn take<Txn: tc_collection::StorageContext>(
     name: &str,
 ) -> tc_error::TCResult<State<Txn>> {
     params
-        .remove(&name.parse::<tc_ir::Id>().expect("static native parameter"))
+        .remove(name)
         .ok_or_else(|| tc_error::TCError::bad_request(format!("missing {name} parameter")))
 }
 
@@ -1356,13 +893,9 @@ fn value<'a, Txn: tc_collection::StorageContext>(
     state: &'a State<Txn>,
     name: &str,
 ) -> tc_error::TCResult<&'a Value> {
-    if let State::Scalar(Scalar::Value(value)) = state {
-        return Ok(value);
-    }
-
-    Err(tc_error::TCError::bad_request(format!(
-        "expected {name} to be a scalar value"
-    )))
+    <&Value>::try_cast_from(state, |_| {
+        tc_error::TCError::bad_request(format!("expected {name} to be a scalar value"))
+    })
 }
 
 fn number<Txn: tc_collection::StorageContext>(
@@ -1374,45 +907,7 @@ fn number<Txn: tc_collection::StorageContext>(
 }
 
 fn string<Txn: tc_collection::StorageContext>(state: &State<Txn>) -> Option<&str> {
-    match state {
-        State::Scalar(Scalar::Value(value)) => <&str>::opt_cast_from(value),
-        _ => None,
-    }
-}
-
-fn items<Txn: tc_collection::StorageContext>(
-    state: State<Txn>,
-    operation: &str,
-) -> tc_error::TCResult<Vec<State<Txn>>> {
-    match state {
-        State::Tuple(items) => return Ok(items),
-        State::Map(map) => {
-            return Ok(map
-                .into_iter()
-                .map(|(id, _)| State::from(Value::from(id.to_string())))
-                .collect());
-        }
-        State::Scalar(scalar) => match scalar {
-            Scalar::Tuple(items) => {
-                return Ok(items
-                    .into_iter()
-                    .map(|scalar| State::Scalar(scalar))
-                    .collect());
-            }
-            Scalar::Map(map) => {
-                return Ok(map
-                    .into_iter()
-                    .map(|(id, _)| State::from(Value::from(id.to_string())))
-                    .collect());
-            }
-            _ => {}
-        },
-        _ => {}
-    }
-
-    Err(tc_error::TCError::bad_request(format!(
-        "expected tuple or map for {operation}"
-    )))
+    <&str>::opt_cast_from(<&Value>::opt_cast_from(state)?)
 }
 
 fn tuple_index(index: number_general::Number) -> tc_error::TCResult<usize> {
@@ -1443,26 +938,7 @@ fn lookup<Txn: tc_collection::StorageContext>(
                 .cloned()
                 .ok_or_else(|| tc_error::TCError::bad_request("map key not found"));
         }
-        (State::Scalar(scalar), key) => match (&scalar, key) {
-            (Scalar::Tuple(items), Value::Number(index)) => {
-                let index = tuple_index(*index)?;
-                return items
-                    .get(index)
-                    .cloned()
-                    .map(|scalar| State::Scalar(scalar))
-                    .ok_or_else(|| tc_error::TCError::bad_request("tuple index out of bounds"));
-            }
-            (Scalar::Map(map), Value::String(key)) => {
-                return map
-                    .get(&key.parse::<tc_ir::Id>().map_err(|error| {
-                        tc_error::TCError::bad_request(format!("invalid map key: {error}"))
-                    })?)
-                    .cloned()
-                    .map(|scalar| State::Scalar(scalar))
-                    .ok_or_else(|| tc_error::TCError::bad_request("map key not found"));
-            }
-            _ => {}
-        },
+
         _ => {}
     }
 
@@ -1474,18 +950,11 @@ fn state_params<Txn: tc_collection::StorageContext>(
 ) -> tc_error::TCResult<Map<State<Txn>>> {
     match state {
         State::Map(map) => Ok(map),
-        State::Scalar(scalar) => match scalar {
-            Scalar::Map(map) => Ok(map
+        state @ (State::Value(_) | State::Op(_) | State::Ref(_)) => {
+            Ok([("state".parse().expect("static state id"), state)]
                 .into_iter()
-                .map(|(id, scalar)| (id, State::Scalar(scalar)))
-                .collect()),
-            kind => Ok([(
-                "state".parse().expect("static state id"),
-                State::Scalar(kind),
-            )]
-            .into_iter()
-            .collect()),
-        },
+                .collect())
+        }
         _ => Err(tc_error::TCError::bad_request(
             "expected map for reduce state",
         )),

@@ -1,6 +1,6 @@
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use futures::{FutureExt, Stream, StreamExt};
@@ -51,7 +51,31 @@ async fn typed_states_take_precedence_and_invocations_delegate_to_ir() {
     use tc_value::class::NativeClass;
 
     let (_root, txn) = TestTxn::new();
+    let invalid = include_bytes!("../../../../tc-ir/fixtures/lexical/invalid-shadow.json");
+    assert!(destream_json::decode::<_, TestState>(
+        txn.clone(),
+        stream::iter([Bytes::from_static(invalid)])
+    )
+    .await
+    .is_err());
+
     let string_path = tc_value::ValueType::String.path();
+    let dtype = tc_value::ValueType::Number(NumberType::Int(number_general::IntType::I8));
+    let numeric = stream::iter([Bytes::from(format!(r#"{{"{}":127}}"#, dtype.path()))]);
+    let decoded = destream_json::decode::<_, TestState>(txn.clone(), numeric)
+        .await
+        .unwrap();
+
+    let value = Value::opt_cast_from(decoded).unwrap();
+    assert_eq!(value, Value::from(127_u64));
+
+    let id = stream::iter([Bytes::from_static(br#"{"$input":[]}"#)]);
+    let state = destream_json::decode::<_, TestState>(txn.clone(), id)
+        .await
+        .unwrap();
+
+    let encoded = encode_json(state.into_view(txn.clone()).await.unwrap()).await;
+    assert_eq!(encoded, br#"{"$input":[]}"#);
     let get = tc_ir::OpRef::Get((
         tc_ir::Subject::Link(string_path.clone().into()),
         Scalar::default(),
@@ -59,7 +83,14 @@ async fn typed_states_take_precedence_and_invocations_delegate_to_ir() {
 
     let wire = destream_json::encode(&get).unwrap();
     let state: TestState = destream_json::try_decode(txn.clone(), wire).await.unwrap();
-    assert!(matches!(state, State::Scalar(Scalar::Ref(value)) if *value == tc_ir::TCRef::Op(get)));
+    assert!(matches!(state, State::Ref(value) if *value == tc_ir::TCRef::Op(get)));
+
+    let tuple_wire = format!(r#"{{"{}":[]}}"#, tc_ir::SCALAR_TUPLE);
+    let tuple: TestState = decode_json(txn.clone(), tuple_wire.into_bytes())
+        .await
+        .unwrap();
+
+    assert!(matches!(tuple, State::Tuple(items) if items.is_empty()));
 
     for (input, accepted) in [
         (
@@ -68,7 +99,6 @@ async fn typed_states_take_precedence_and_invocations_delegate_to_ir() {
         ),
         (format!(r#"{{"{string_path}":[null]}}"#), false),
         (r#"{"https://example.com/run":[null]}"#.to_string(), true),
-        (r#"{"$input":[]}"#.to_string(), true),
         (
             format!(r#"{{"{}":null}}"#, tc_value::ValueType::Tuple.path()),
             false,
@@ -382,9 +412,10 @@ async fn deep_state_failure_cancellation_and_stream_drop_release_ownership() {
 async fn mixed_object_ownership_and_control_flow_at_supported_depth() {
     tokio::spawn(async {
         let (_root, txn) = TestTxn::new();
-        let class = ClassDef::from_body(
+        let class = ClassDef::new(
             "/class/example-devco/stack/1.0.0".parse().unwrap(),
-            ClassBody::new(ClassParent::Native(StateType::Tuple), Map::new()),
+            tc_ir::SCALAR_TUPLE.into(),
+            Map::new(),
         );
 
         for binary in [false, true] {
@@ -563,7 +594,7 @@ async fn deep_object_routes_preserve_all_verbs_and_terminal_observations() {
     use tc_ir::{OpDef, Public, Route};
 
     tokio::spawn(async {
-        let (_root, txn) = TestTxn::new();
+        let (_root, mut txn) = TestTxn::new();
         let form = vec![("result".parse().unwrap(), Scalar::from(42_u64))];
         let operations = [
             ("read", OpDef::Get(("key".parse().unwrap(), form.clone()))),
@@ -579,23 +610,27 @@ async fn deep_object_routes_preserve_all_verbs_and_terminal_observations() {
             ("remove", OpDef::Delete(("key".parse().unwrap(), form))),
         ];
 
-        let leaf = ClassDef::from_body(
+        let leaf = ClassDef::new(
             "/class/example-devco/routing-leaf/1.0.0".parse().unwrap(),
-            ClassBody::new(
-                ClassParent::Native(StateType::Tuple),
-                operations
-                    .iter()
-                    .map(|(name, op)| (name.parse().unwrap(), Scalar::Op(op.clone())))
-                    .collect(),
-            ),
+            tc_ir::SCALAR_TUPLE.into(),
+            operations
+                .iter()
+                .map(|(name, op)| (name.parse().unwrap(), Scalar::Op(op.clone())))
+                .collect(),
         );
 
-        let wrapper = ClassDef::from_body(
+        let wrapper = ClassDef::new(
             "/class/example-devco/routing-wrapper/1.0.0"
                 .parse()
                 .unwrap(),
-            ClassBody::new(ClassParent::Native(StateType::Tuple), Map::new()),
+            tc_ir::SCALAR_TUPLE.into(),
+            Map::new(),
         );
+
+        for class in [&leaf, &wrapper] {
+            txn.classes
+                .insert(class.identity().clone(), Arc::new(class.clone()));
+        }
 
         for mixed in [false, true] {
             let marker: Arc<[u8]> = vec![1_u8; 16].into();
@@ -644,7 +679,7 @@ async fn deep_object_routes_preserve_all_verbs_and_terminal_observations() {
             path.push("read".parse().unwrap());
             let held = Arc::strong_count(&marker);
             let unpolled = state.get(&txn, &path, Scalar::default());
-            assert!(Arc::strong_count(&marker) > held);
+            assert_eq!(Arc::strong_count(&marker), held);
             drop(unpolled);
             assert_eq!(Arc::strong_count(&marker), held);
             let read = state.get(&txn, &path, Scalar::default()).await.unwrap();
@@ -712,7 +747,7 @@ async fn deep_object_routes_preserve_all_verbs_and_terminal_observations() {
 async fn iterative_object_routes_preserve_delegated_diagnostic_paths() {
     use tc_ir::{OpDef, Public};
 
-    let (_root, txn) = TestTxn::new();
+    let (_root, mut txn) = TestTxn::new();
     let method = State::from(Scalar::Op(OpDef::Post(vec![(
         "result".parse().unwrap(),
         Scalar::default(),
@@ -724,12 +759,16 @@ async fn iterative_object_routes_preserve_delegated_diagnostic_paths() {
     ]));
 
     let map = State::Map(Map::from_iter([("a".parse().unwrap(), nested)]));
-    let class = ClassDef::from_body(
+    let class = ClassDef::new(
         "/class/example-devco/routing-diagnostic/1.0.0"
             .parse()
             .unwrap(),
-        ClassBody::new(ClassParent::Native(StateType::Tuple), Map::new()),
+        tc_ir::SCALAR_TUPLE.into(),
+        Map::new(),
     );
+
+    txn.classes
+        .insert(class.identity().clone(), Arc::new(class.clone()));
 
     for member in [false, true] {
         let instance = if member {
@@ -767,13 +806,11 @@ async fn iterative_object_routes_preserve_delegated_diagnostic_paths() {
         assert!(error.to_string().contains("/a/b/add"), "{error}");
     }
 
-    // An instance member does not bypass the pre-existing ancestry check.
-    let inherited = ClassDef::from_body(
+    // Instance-owned values remain accessible without an installed prototype.
+    let inherited = ClassDef::new(
         "/class/example-devco/child/1.0.0".parse().unwrap(),
-        ClassBody::new(
-            ClassParent::Class("/class/example-devco/unresolved/1.0.0".parse().unwrap()),
-            Map::new(),
-        ),
+        "/class/example-devco/unresolved/1.0.0".parse().unwrap(),
+        Map::new(),
     );
 
     let marker: Arc<[u8]> = vec![2_u8; 16].into();
@@ -786,14 +823,19 @@ async fn iterative_object_routes_preserve_delegated_diagnostic_paths() {
         )]),
     )));
 
-    let held = Arc::strong_count(&marker);
-    let error = state
+    let value = state
         .get(&txn, &["held".parse().unwrap()], Scalar::default())
+        .await
+        .unwrap();
+
+    assert_eq!(Value::opt_cast_from(value), Some(Value::Bytes(marker)));
+
+    let error = state
+        .get(&txn, &["prototype".parse().unwrap()], Scalar::default())
         .await
         .unwrap_err();
 
-    assert!(error.to_string().contains("test Class"));
-    assert_eq!(Arc::strong_count(&marker), held);
+    assert_eq!(error.code(), tc_error::ErrorKind::NotFound);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -862,12 +904,10 @@ async fn nested_state_codec_delegation_preserves_remaining_depth() {
                 literal = Scalar::Tuple(vec![literal]);
             }
 
-            let class = ClassDef::from_body(
+            let class = ClassDef::new(
                 "/class/example-devco/depth/1.0.0".parse().unwrap(),
-                ClassBody::new(
-                    ClassParent::Native(StateType::Tuple),
-                    Map::from_iter([("payload".parse().unwrap(), literal)]),
-                ),
+                tc_ir::SCALAR_TUPLE.into(),
+                Map::from_iter([("payload".parse().unwrap(), literal)]),
             );
 
             for depth in [

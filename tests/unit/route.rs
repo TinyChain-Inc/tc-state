@@ -1,18 +1,30 @@
+use pathlink::Link;
 use safecast::TryCastFrom;
 use tc_ir::{Public, Route};
 use tc_value::Value;
 
-use crate::Gateway;
-use crate::state::tests::TestTxn;
 use super::*;
+use crate::state::tests::TestTxn;
+use crate::Gateway;
 
 impl Gateway for TestTxn {
+    fn materialized_text_bytes(&self) -> usize {
+        1024
+    }
+
     fn check_write(&self) -> tc_error::TCResult<()> {
         Ok(())
     }
 
-    async fn resolve_class(&self, _identity: &Link) -> tc_error::TCResult<ClassDef> {
-        Err(tc_error::TCError::not_found("test Class"))
+    async fn resolve_class(
+        &self,
+        identity: &Link,
+    ) -> tc_error::TCResult<(std::sync::Arc<ClassDef>, Self)> {
+        self.classes
+            .get(identity)
+            .cloned()
+            .map(|class| (class, self.clone()))
+            .ok_or_else(|| tc_error::TCError::not_found("test Class"))
     }
 
     async fn get(&self, _target: Link, _key: Scalar) -> tc_error::TCResult<State<Self>> {
@@ -46,19 +58,17 @@ impl OpExecutor for TestTxn {
         &self,
         definition: OpDef,
         _args: State<Self>,
-        _subject: Option<State<Self>>,
-        _declared_by: Option<Link>,
+        _subject: Option<std::sync::Arc<State<Self>>>,
     ) -> tc_error::TCResult<State<Self>> {
-        Ok(State::Scalar(Scalar::Op(definition)))
+        Ok(State::Op(definition))
     }
 }
 
 #[tokio::test]
 async fn scalar_attributes_construct_subjects_only_for_methods() {
-    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use safecast::TryCastFrom;
-
     use tc_ir::{IdRef, OpRef, Subject, TCRef};
 
     let (_root, txn) = TestTxn::new();
@@ -111,13 +121,22 @@ async fn scalar_attributes_construct_subjects_only_for_methods() {
         OpDef::Post(vec![]),
         OpDef::Delete((key, vec![])),
     ] {
-        let calls = Cell::new(0);
-        let handler = route_scalar(&Scalar::Op(op.clone()), || {
-            calls.set(calls.get() + 1);
+        let calls = AtomicUsize::new(0);
+        let scalar = Scalar::Op(op.clone());
+        let bind = || {
+            calls.fetch_add(1, Ordering::Relaxed);
             State::from(42_u64)
-        });
+        };
 
-        assert_eq!(calls.get(), 1);
+        let unsupported = route_scalar(&scalar, bind);
+        if matches!(op, OpDef::Get(_)) {
+            assert!(unsupported.post().is_none());
+        } else {
+            assert!(unsupported.get().is_none());
+        }
+
+        let handler = route_scalar(&scalar, bind);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
         match op {
             OpDef::Get(_) => {
                 handler.get().unwrap()(&txn, Scalar::default())
@@ -125,7 +144,7 @@ async fn scalar_attributes_construct_subjects_only_for_methods() {
                     .unwrap();
             }
             OpDef::Put(_) => {
-                handler.put().unwrap()(&txn, Scalar::default(), State::None)
+                handler.put().unwrap()(&txn, Scalar::default(), State::default())
                     .await
                     .unwrap();
             }
@@ -139,13 +158,13 @@ async fn scalar_attributes_construct_subjects_only_for_methods() {
             }
         }
 
-        assert_eq!(calls.get(), 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 }
 
 #[tokio::test]
 async fn static_routes_native_number_operations() {
-    let routes = Static::<TestTxn>::default();
+    let routes = tc_ir::ScalarRoutes::<State<TestTxn>>::default();
     let path: pathlink::PathBuf = "/scalar/value/number/add".parse().unwrap();
     let handler = routes.route(&path).expect("number route");
     let get = handler.get().expect("GET handler");
@@ -205,12 +224,39 @@ async fn static_routes_native_number_operations() {
 
         assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
     }
+
+    let path: pathlink::PathBuf = "/scalar/value/number/gt".parse().unwrap();
+    let params = Map::from_iter([
+        ("l".parse().unwrap(), State::from(3_u64)),
+        ("r".parse().unwrap(), State::from(2_u64)),
+    ]);
+    let result = routes.post(&txn, &path, params).await.unwrap();
+    assert_eq!(Value::opt_cast_from(result), Some(Value::from(true)));
 }
 
 #[tokio::test]
 async fn native_values_own_their_operations() {
     let (_root, txn) = TestTxn::new();
     let number = State::from(Value::Number(2.into()));
+    let null = State::default();
+    let none_path = tc_value::class::NativeClass::path(&tc_value::ValueType::None);
+    for wire in ["null".to_string(), format!(r#"{{"{none_path}":null}}"#)] {
+        let input = futures::stream::iter([bytes::Bytes::from(wire)]);
+        let decoded: State<TestTxn> = destream_json::decode(txn.clone(), input).await.unwrap();
+        assert_eq!(Value::opt_cast_from(decoded.clone()), Some(Value::None));
+        let params = Map::from_iter([("r".parse().unwrap(), decoded)]);
+        let result = null
+            .post(&txn, &["eq".parse().unwrap()], params)
+            .await
+            .unwrap();
+
+        assert_eq!(Value::opt_cast_from(result), Some(Value::from(true)));
+    }
+
+    let empty = State::<TestTxn>::Tuple(Vec::new());
+    assert!(!empty.is_none());
+    assert!(null.is_none());
+
     let mut params = Map::new();
     params.insert("r".parse().unwrap(), State::from(Value::Number(3.into())));
     let add_path = ["add".parse().unwrap()];
@@ -268,15 +314,15 @@ async fn native_values_own_their_operations() {
         (Value::from(7_u64), Value::from("7"), false),
     ] {
         let subject = State::from(left);
-        let params = [("r".parse().unwrap(), State::from(right))]
-            .into_iter()
-            .collect();
+        for (method, expected) in [("eq", expected), ("ne", !expected)] {
+            let params = Map::from_iter([("r".parse().unwrap(), State::from(right.clone()))]);
+            let result = subject
+                .post(&txn, &[method.parse().unwrap()], params)
+                .await
+                .unwrap();
 
-        let equal = subject.route(&eq_path).unwrap().post().unwrap()(&txn, params)
-            .await
-            .unwrap();
-
-        assert_eq!(Value::opt_cast_from(equal), Some(Value::from(expected)));
+            assert_eq!(Value::opt_cast_from(result), Some(Value::from(expected)));
+        }
     }
 
     let template = State::from(Value::from("{{link}} {{number}} {{string}}"));
@@ -308,6 +354,18 @@ async fn native_values_own_their_operations() {
 
     assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
 
+    let template = State::from(Value::from("{{string}}{{number}}"));
+    let params = Map::from_iter([
+        (
+            "string".parse().unwrap(),
+            State::from(Value::from("x".repeat(txn.materialized_text_bytes()))),
+        ),
+        ("number".parse().unwrap(), State::from(7_u64)),
+    ]);
+
+    let error = template.post(&txn, &render_path, params).await.unwrap_err();
+    assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
+
     let tuple = State::Tuple(vec![
         State::from(1_u64),
         State::from(2_u64),
@@ -325,15 +383,8 @@ async fn native_values_own_their_operations() {
 
     assert!(matches!(&slice, State::Tuple(items) if items.len() == 2));
 
-    // The native and Scalar tuple representations enforce the same checked index contract.
-    for subject in [
-        &tuple,
-        &State::Scalar(Scalar::Tuple(vec![
-            Scalar::from(Value::from(1u64)),
-            Scalar::from(Value::from(2u64)),
-            Scalar::from(Value::from(3u64)),
-        ])),
-    ] {
+    {
+        let subject = &tuple;
         let lookup_path = ["get".parse().unwrap()];
         for invalid in [
             number_general::Number::from(-1i64),
@@ -439,93 +490,107 @@ async fn native_values_own_their_operations() {
 }
 
 #[tokio::test]
-async fn iterative_selection_binds_the_selected_instance_and_declaring_class() {
+async fn terminal_tensor_members_delegate_keys_and_return_read_only_views() {
+    use crate::Collection;
+
+    const CLASS: pathlink::PathLabel =
+        pathlink::path_label(&["class", "example-devco", "tensor", "1.0.0"]);
+
     let (_root, txn) = TestTxn::new();
-    let definition = OpDef::Post(vec![("result".parse().unwrap(), Scalar::default())]);
-    let declared: Link = "/class/example-devco/declared/1.0.0".parse().unwrap();
-    let class = ClassDef::from_body(
-        declared.clone(),
-        super::super::ClassBody::new(
-            super::super::ClassParent::Native(super::super::StateType::Tuple),
-            Map::from_iter([("call".parse().unwrap(), Scalar::Op(definition.clone()))]),
-        ),
+    let tensor = crate::state::tests::dense_tensor(&txn, &[2], &[1.0, 2.0]).await;
+
+    let members = Map::from_iter([(
+        "data".parse().unwrap(),
+        State::from(Collection::Tensor(tensor)),
+    )]);
+
+    let instance = ClassInstance::new(
+        State::Tuple(vec![]),
+        ClassDef::new(CLASS.into(), tc_ir::SCALAR_TUPLE.into(), Map::new()),
+        members.clone(),
     );
 
-    let selected = ClassInstance::new(
-        State::default(),
-        class,
-        Map::from_iter([("marker".parse().unwrap(), State::from(42_u64))]),
-    );
+    let member_path = ["data".parse().unwrap()];
+    let key = Scalar::Tuple(vec![Scalar::from(1_u64)]);
+    for subject in [State::Map(members), State::from(Object::Instance(instance))] {
+        let point = subject.get(&txn, &member_path, key.clone()).await.unwrap();
+        assert_eq!(Value::opt_cast_from(point), Some(Value::from(2.0_f32)));
 
-    let wrapper = ClassDef::from_body(
-        "/class/example-devco/wrapper/1.0.0".parse().unwrap(),
-        super::super::ClassBody::new(
-            super::super::ClassParent::Native(super::super::StateType::Tuple),
-            Map::new(),
-        ),
-    );
+        let error = subject
+            .get(&txn, &member_path, Scalar::Tuple(Vec::new()))
+            .await
+            .unwrap_err();
 
-    let outer = ClassInstance::new(
-        State::from(Object::Instance(selected)),
-        wrapper,
-        Map::from_iter([("marker".parse().unwrap(), State::from(99_u64))]),
-    );
+        assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
 
-    let Selected::Method(method, _) = (InstanceHandler {
-        instance: outer,
-        path: vec!["call".parse().unwrap()],
-    })
-    .select(&txn, false)
-    .await
-    .unwrap() else {
-        panic!("bound method")
-    };
+        let view = subject
+            .get(&txn, &member_path, Scalar::default())
+            .await
+            .unwrap();
 
-    assert_eq!(method.declared_by, Some(declared));
-    assert_eq!(method.definition, definition);
-    let State::Object(object) = &method.subject else {
-        panic!("instance")
-    };
+        let State::Collection(Collection::Tensor(view)) = view else {
+            panic!("expected a Tensor view");
+        };
 
-    let Object::Instance(instance) = object.as_ref() else {
-        panic!("instance")
-    };
-
-    assert_eq!(
-        Value::opt_cast_from(instance.members()["marker"].clone()),
-        Some(Value::from(42_u64))
-    );
+        assert!(view.write_value(&txn, &[1], 0.0_f32.into()).await.is_err());
+    }
 }
 
-#[test]
-fn class_and_instance_are_native_state_routes() {
-    let identity: Link = "/class/example-devco/example/1.0.0"
-        .parse()
-        .expect("class identity");
+#[tokio::test]
+async fn concatenation_uses_the_host_text_limit() {
+    let (_root, txn) = TestTxn::new();
+    let path = ["concat".parse().unwrap()];
+    let bytes = txn.materialized_text_bytes();
+    let left = State::from(Value::from("x".repeat(bytes - 2)));
+    for (suffix, accepted) in [("é", true), ("é!", false)] {
+        let params = Map::from_iter([("r".parse().unwrap(), State::from(Value::from(suffix)))]);
+        let result = left.post(&txn, &path, params).await;
+        if accepted {
+            assert!(
+                matches!(result.unwrap(), State::Value(Value::String(text)) if text.len() == bytes)
+            );
+        } else {
+            assert_eq!(result.unwrap_err().code(), tc_error::ErrorKind::BadRequest);
+        }
+    }
+}
 
-    let mut prototype = Map::new();
-    prototype.insert(
-        "call".parse().expect("method name"),
-        Scalar::Op(OpDef::Post(vec![(
-            "result".parse().unwrap(),
-            Scalar::default(),
-        )])),
-    );
+#[tokio::test]
+async fn number_routes_use_checked_operations() {
+    let (_root, txn) = TestTxn::new();
+    let subject = State::from(5_u64);
+    for (method, expected) in [
+        ("sub", Value::from(3_u64)),
+        ("mul", Value::from(10_u64)),
+        ("div", Value::from(2.5_f64)),
+        ("ne", Value::from(true)),
+        ("lt", Value::from(false)),
+        ("le", Value::from(false)),
+        ("ge", Value::from(true)),
+        ("and", Value::from(true)),
+        ("or", Value::from(true)),
+        ("xor", Value::from(false)),
+    ] {
+        let args = Map::from_iter([("r".parse().unwrap(), State::from(2_u64))]);
+        let result = subject
+            .post(&txn, &[method.parse().unwrap()], args)
+            .await
+            .unwrap();
 
-    let class = ClassDef::new(
-        identity,
-        [1; 32],
-        super::super::ClassParent::Native(super::super::StateType::Tuple),
-        prototype,
-    );
+        assert_eq!(Value::opt_cast_from(result), Some(expected));
+    }
 
-    let class_state = State::<TestTxn>::Object(Box::new(Object::Class(class.clone())));
-    assert!(class_state.route(&[]).is_some());
+    let result = subject
+        .post(&txn, &["not".parse().unwrap()], Map::new())
+        .await
+        .unwrap();
+    assert_eq!(Value::opt_cast_from(result), Some(Value::from(false)));
 
-    let instance = ClassInstance::new(State::None, class, Map::new());
-    let instance_state = State::<TestTxn>::Object(Box::new(Object::Instance(instance)));
-    assert!(instance_state.route(&[]).is_none());
-    assert!(instance_state
-        .route(&["call".parse().expect("method path")])
-        .is_some());
+    let subject = State::from(Value::Tuple(vec![Value::from(5_u64)]));
+    let params = Map::from_iter([("r".parse().unwrap(), State::Tuple(vec![State::from(5_u64)]))]);
+    let error = subject
+        .post(&txn, &["eq".parse().unwrap()], params)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
 }

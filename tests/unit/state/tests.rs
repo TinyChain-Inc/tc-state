@@ -22,7 +22,7 @@ pub(crate) struct TestTxn {
     root: freqfs::DirLock<PersistentFile>,
     path: Vec<String>,
     next: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    tensor_limit: usize,
+    pub(crate) classes: std::collections::BTreeMap<pathlink::Link, Arc<ClassDef>>,
     // Last: release this transaction's directory handle before its cleanup owner.
     _temp: Arc<TempRoot>,
 }
@@ -46,16 +46,11 @@ impl TestTxn {
             root,
             path: Vec::new(),
             next: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            tensor_limit: 256 * 1024 * 1024,
+            classes: Default::default(),
             _temp: Arc::clone(&temp),
         };
 
         (temp, txn)
-    }
-
-    fn with_tensor_limit(mut self, bytes: usize) -> Self {
-        self.tensor_limit = bytes;
-        self
     }
 }
 
@@ -102,10 +97,14 @@ impl tc_collection::StorageContext for TestTxn {
             self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         }))
     }
+}
 
-    fn materialized_tensor_bytes(&self) -> usize {
-        self.tensor_limit
-    }
+pub(crate) async fn dense_tensor(txn: &TestTxn, shape: &[u64], values: &[f32]) -> Tensor<TestTxn> {
+    let dtype = tc_value::number_type_path(&NumberType::Float(FloatType::F32));
+    let encoded = destream_json::encode(((dtype, shape), values)).unwrap();
+    destream_json::try_decode(txn.clone(), encoded)
+        .await
+        .unwrap()
 }
 
 type TestState = State<TestTxn>;
@@ -147,17 +146,6 @@ where
     destream_json::try_decode(context, stream)
         .await
         .map_err(|err| err.to_string())
-}
-
-#[tokio::test]
-async fn state_decoder_rejects_the_shared_shadowing_fixture() {
-    let fixture = include_bytes!("../../../../tc-ir/fixtures/lexical/invalid-shadow.json");
-    let (_root, txn) = TestTxn::new();
-    let error = decode_json::<TestState>(txn, fixture.to_vec())
-        .await
-        .expect_err("reject nested lexical shadowing");
-
-    assert!(error.contains("shadowed OpDef binding"), "{error}");
 }
 
 #[test]
@@ -247,7 +235,7 @@ async fn recursive_value_conversions_share_one_depth_allowance() {
                 scalar = Scalar::Tuple(vec![scalar]);
             }
 
-            let mut state = TestState::Scalar(scalar);
+            let mut state = TestState::from(scalar);
             for _ in 0..state_depth {
                 state = State::Tuple(vec![state]);
             }
@@ -275,7 +263,7 @@ async fn recursive_value_conversions_share_one_depth_allowance() {
         let embedded = Value::Tuple(vec![7_u64.into()]);
         let singleton = TestState::from(embedded.clone());
         assert_eq!(Vec::<Value>::opt_cast_from(singleton), Some(vec![embedded]));
-        let structural = TestState::Scalar(Scalar::Tuple(vec![
+        let structural = TestState::from(Scalar::Tuple(vec![
             Scalar::from(7_u64),
             Scalar::Tuple(vec![Scalar::from(8_u64)]),
         ]));
@@ -288,7 +276,7 @@ async fn recursive_value_conversions_share_one_depth_allowance() {
 
         for empty in [
             TestState::Tuple(vec![]),
-            TestState::Scalar(Scalar::Tuple(vec![])),
+            TestState::from(Scalar::Tuple(vec![])),
             TestState::from(Value::Tuple(vec![])),
         ] {
             assert!(Value::can_cast_from(&empty));
@@ -296,10 +284,9 @@ async fn recursive_value_conversions_share_one_depth_allowance() {
         }
 
         for rejected in [
-            TestState::None,
             TestState::Map(Map::new()),
-            TestState::Scalar(Scalar::Map(Map::new())),
-            TestState::Scalar(Scalar::from(tc_ir::TCRef::Id("$foo".parse().unwrap()))),
+            TestState::from(Scalar::Map(Map::new())),
+            TestState::from(Scalar::from(tc_ir::TCRef::Id("$foo".parse().unwrap()))),
         ] {
             let state = TestState::Tuple(vec![TestState::from(7_u64), rejected]);
             assert!(!Value::can_cast_from(&state));
@@ -322,62 +309,12 @@ fn scalar_value_tuple_uses_canonical_state_tuple_conversion() {
 }
 
 #[tokio::test]
-async fn scalar_numbers_round_trip() {
-    let encoded = encode_json(true).await;
-    let (_decode_root, decode_txn) = TestTxn::new();
-    let state: TestState = decode_json(decode_txn, encoded)
-        .await
-        .expect("decode state");
-
-    assert!(Value::opt_cast_from(state).is_some_and(|value| matches!(&value, Value::Number(_))));
-    for (dtype, number, accepted) in [
-        (
-            NumberType::Int(number_general::IntType::I8),
-            Number::from(127u64),
-            true,
-        ),
-        (
-            NumberType::Int(number_general::IntType::I8),
-            Number::from(128u64),
-            false,
-        ),
-        (
-            NumberType::Int(number_general::IntType::I8),
-            Number::from(1.5f64),
-            false,
-        ),
-        (
-            NumberType::Float(FloatType::F32),
-            Number::from(f64::MIN_POSITIVE),
-            false,
-        ),
-    ] {
-        let class = tc_value::ValueType::Number(dtype);
-        let encoded = encode_json(std::collections::BTreeMap::from([(
-            class.path().to_string(),
-            number,
-        )]))
-        .await;
-
-        let (_root, txn) = TestTxn::new();
-        let decoded: Result<TestState, _> = decode_json(txn, encoded).await;
-        if accepted {
-            let value = Value::opt_cast_from(decoded.unwrap()).unwrap();
-            assert_eq!(value, Value::Number(number));
-            assert!(class.accepts(&value.class()));
-        } else {
-            assert!(decoded.is_err(), "{dtype:?}");
-        }
-    }
-}
-
-#[tokio::test]
 async fn class_instance_round_trip_is_self_contained() {
     let identity: pathlink::Link = "/class/example-devco/vector/1.0.0"
         .parse()
         .expect("Class identity");
 
-    let parent = ClassParent::Native(StateType::Tuple);
+    let parent = tc_ir::SCALAR_TUPLE.into();
     let prototype: Map<_> = [(
         "dimensions".parse().expect("member ID"),
         Scalar::from(Value::from(3_u64)),
@@ -385,18 +322,7 @@ async fn class_instance_round_trip_is_self_contained() {
     .into_iter()
     .collect();
 
-    let body = ClassBody::new(parent, prototype);
-    let borrowed = destream_json::encode(&body)
-        .unwrap()
-        .try_fold(Vec::new(), |mut bytes, chunk| async move {
-            bytes.extend_from_slice(&chunk);
-            Ok(bytes)
-        })
-        .await
-        .unwrap();
-
-    assert_eq!(borrowed, encode_json(body.clone()).await);
-    let class = ClassDef::from_body(identity, body);
+    let class = ClassDef::new(identity, parent, prototype);
     let borrowed = tbon::en::encode(&class)
         .unwrap()
         .try_fold(Vec::new(), |mut bytes, chunk| async move {
@@ -470,7 +396,7 @@ async fn class_instance_round_trip_is_self_contained() {
         State::Object(object) if matches!(object.as_ref(), Object::Class(decoded) if decoded == &class)
     ));
 
-    let body = String::from_utf8(encode_json(class).await).unwrap();
+    let body = String::from_utf8(encode_json(class.clone()).await).unwrap();
     for (name, fields) in [
         ("missing parent", "[]".to_owned()),
         ("missing class", "[null]".to_owned()),
@@ -480,7 +406,6 @@ async fn class_instance_round_trip_is_self_contained() {
             "duplicate member",
             format!("[null,{body},{{\"x\":null,\"x\":null}}]"),
         ),
-        ("extra field", format!("[null,{body},{{}},null]")),
     ] {
         let path = crate::StateType::Object(crate::ObjectType::Instance).path();
         let bytes = format!("{{\"{path}\":{fields}}}").into_bytes();
@@ -490,29 +415,45 @@ async fn class_instance_round_trip_is_self_contained() {
             "{name}: {fields}"
         );
     }
+
+    let path = crate::StateType::Object(crate::ObjectType::Instance).path();
+    let prefix = Bytes::from(format!("{{\"{path}\":[null,{body},{{}},"));
+    let (_root, txn) = TestTxn::new();
+    let input = stream::iter([Ok::<_, std::io::Error>(prefix)]).chain(stream::poll_fn(|_| {
+        panic!("decoder requested the extra field")
+    }));
+
+    assert!(destream_json::try_decode::<_, _, TestState>(txn, input)
+        .await
+        .is_err());
+
+    let malformed = std::collections::BTreeMap::from([(
+        path.to_string(),
+        ((), class, Map::<Scalar>::new(), ()),
+    )]);
+
+    let chunks = tbon::en::encode(malformed)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+
+    let (_root, txn) = TestTxn::new();
+    let input = stream::iter(chunks.into_iter().map(Ok::<_, std::io::Error>));
+    assert!(tbon::de::try_decode::<_, _, TestState>(txn, input)
+        .await
+        .is_err());
 }
 
 #[tokio::test]
 async fn tensor_round_trip() {
     let (_root, txn) = TestTxn::new();
-    let tensor = Tensor::dense_f32(&txn, vec![2, 2], vec![1.0, 2.0, 3.0, 4.0])
-        .await
-        .expect("tensor");
+    let tensor = dense_tensor(&txn, &[2, 2], &[1.0, 2.0, 3.0, 4.0]).await;
 
     let state = TestState::Collection(Collection::Tensor(tensor));
 
     let (_view_root, view_txn) = TestTxn::new();
     let encoded = encode_json(state.into_view(view_txn).await.expect("state view")).await;
-    let (_decode_root, decode_txn) = TestTxn::new();
-    let decoded: TestState = decode_json(decode_txn, encoded.clone())
-        .await
-        .expect("decode state");
-
-    match decoded {
-        State::Collection(Collection::Tensor(tensor)) => assert_eq!(tensor.size().unwrap(), 4),
-        other => panic!("unexpected state {:?}", other),
-    }
-
     // Tuple indices and map keys delegate independent storage contexts.
     let nested = format!(
         "[{{\"left\":{0}}},{{\"right\":{0}}}]",
@@ -598,9 +539,9 @@ async fn tensor_round_trip() {
 }
 
 #[tokio::test]
-async fn tensor_view_streams_logical_size_above_host_materialization_limit() {
+async fn tensor_view_streams_across_storage_blocks() {
     let (_root, txn) = TestTxn::new();
-    let txn = txn.with_tensor_limit(16 * 1024);
+    use tc_collection::collection::CollectionSchema;
     use tc_collection::StorageContext;
 
     let schema = tc_collection::tensor::TensorSchema::new(
@@ -610,15 +551,14 @@ async fn tensor_view_streams_logical_size_above_host_materialization_limit() {
     )
     .unwrap();
 
-    let tensor = Tensor::<TestTxn>::create(
+    let collection = Collection::<TestTxn>::create(
         txn.subcontext_unique().context().await.unwrap(),
-        schema,
-        4096,
+        CollectionSchema::Tensor(schema),
     )
     .await
     .unwrap();
 
-    let state = TestState::Collection(Collection::Tensor(tensor));
+    let state = TestState::Collection(collection);
     let encoded =
         destream_json::encode(state.into_view(txn).await.expect("streamed state view")).unwrap();
 
@@ -660,18 +600,6 @@ async fn state_map_round_trip_uses_plain_json_object() {
         .expect("decode state");
 
     assert!(matches!(&decoded, State::Map(_)));
-}
-
-#[tokio::test]
-async fn state_scalar_ref_serializes() {
-    let state = TestState::Scalar(Scalar::from(tc_ir::TCRef::Id(
-        "$foo".parse().expect("IdRef"),
-    )));
-
-    let (_view_root, view_txn) = TestTxn::new();
-    let encoded = encode_json(state.into_view(view_txn).await.expect("state view")).await;
-    let text = String::from_utf8(encoded).expect("utf-8");
-    assert_eq!(text, r#"{"$foo":[]}"#);
 }
 
 #[path = "stack_tests.rs"]

@@ -66,9 +66,15 @@ requirements but owns no execution plan; graph scheduling and `OpDef` execution
 belong to `tc-server`. `Gateway` provides transaction-bound resource access, Class
 lookup, and the inherited write-scope check. `OpExecutor: Gateway` adds only
 server-owned `OpDef` execution. Both are trusted host interfaces; resource owners
-still enforce permissions, and `check_write` is not complete authorization. The
-declaring-Class origin is supplied only by canonical Class routing and is not
-encodable in State or IR.
+still enforce permissions. Class lookup supplies the installed definition and
+its transaction scope together. The instance carries its definition for data
+round trips. Prototype lookup verifies its digest against the installed
+definition before selecting a member. Other invocations inherit the caller's
+execution scope.
+
+Native State stores values, operation definitions, and references as separate
+leaves. Conversion from IR lifts ordinary maps and tuples into State
+containers. The typed Value tuple keeps its scalar representation on the wire.
 
 ## Non-responsibilities
 
@@ -85,8 +91,8 @@ conversion; strings, containers, and other State variants are not coerced.
 
 Value conversion accepts embedded Values, eligible Scalar tuples, and State
 tuples recursively. All three share Value's tuple-depth allowance, checked before
-conversion constructs containers. Other State variants remain rejected, including
-bare `State::None` (an embedded `Value::None` remains valid). Structural tuples
+conversion constructs containers. Explicit null uses `State::Value(Value::None)`
+in both decoded and native State. Structural tuples
 become element sequences in `Vec<Value>` conversion; an embedded Value, including
 a Value tuple, remains one sequence element. Leaf semantics belong to `tc-value`,
 and Scalar eligibility belongs to `tc-ir`.

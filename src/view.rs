@@ -19,7 +19,6 @@ pub enum ObjectView {
 /// A transaction-consistent terminal representation of [`State`].
 /// Collection streams retain their own native resources until consumption or drop.
 pub enum StateView {
-    None,
     Scalar(Scalar),
     Map(Map<StateView>),
     Tuple(Vec<StateView>),
@@ -62,8 +61,9 @@ where
             .map_err(|error| TCError::internal(format!("cannot reserve view frames: {error}")))?;
 
         let mut view = match current {
-            State::None => StateView::None,
-            State::Scalar(scalar) => StateView::Scalar(scalar),
+            State::Value(value) => StateView::Scalar(Scalar::Value(value)),
+            State::Op(op) => StateView::Scalar(Scalar::Op(op)),
+            State::Ref(reference) => StateView::Scalar(Scalar::Ref(reference)),
             State::Collection(collection) => {
                 StateView::Collection(collection.into_view(txn.clone()).await?)
             }
