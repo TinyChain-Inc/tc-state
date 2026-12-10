@@ -6,17 +6,18 @@ service, registry entry, or storage handle.
 
 ## Canonical values
 
-- `ClassBody` contains only the declared parent and prototype.
-- `ClassDef` adds an ordinary identity `Link` and the semantic digest derived
-  from the immutable body.
+- `ClassDef` holds its identity `Link`, declared parent, and prototype. Its
+  semantic digest is derived from the parent and prototype.
 - `Object::Class` and `Object::Instance` are carried by universal `State<Txn>`
   and have symmetric codecs.
-- Decoding recomputes and validates the Class digest before exposing a value.
+- The Class wire payload is `[identity, {superclass: prototype}]`. Decoding
+  derives the digest from the definition. Instance routing checks the digest
+  against the installed Class before resolving its prototype.
 
 At an application boundary the host passes the literal key as an ordinary
-identity `Link` and the bare body to `Class::from_definition`. The host resolves
-authority and dependencies and persists the resulting definition. `tc-state`
-owns no application directory, URI taxonomy, or storage.
+identity `Link` and the parent/prototype map to `ClassDef::from_definition`.
+The host resolves authority and dependencies and persists the resulting
+definition. `tc-state` owns no application directory, URI taxonomy, or storage.
 
 ## Member resolution
 
@@ -43,10 +44,11 @@ which declared it.
 
 ## Runtime boundary
 
-`StateExecutor` is the only host capability required by recursive State
-execution. It provides canonical Class lookup, outbound dispatch, and the
-callback for server-owned `OpDef` execution. The state layer preserves the
-transaction, deadline, method call, declaring-Class origin, and concrete
+Recursive State execution requires `OpExecutor: Gateway`. `Gateway` provides
+canonical Class lookup, outbound dispatch, and the inherited write-scope check;
+`OpExecutor` adds only the call to server-owned `OpDef` execution. Resource
+owners retain authorization, and the server retains scheduling. The state layer
+preserves the transaction, deadline, method call, declaring-Class origin, and concrete
 subject; it does not aggregate application policy, schedule graphs, or choose
 transaction outcomes.
 
@@ -60,5 +62,5 @@ instance ID, or registry membership.
 Changes require deterministic Class and instance round trips plus tests for
 member precedence, bound `$self`, native-parent delegation, declaring-Class
 ownership, malformed definitions, cycles, and depth limits. A mocked
-`StateExecutor` must demonstrate that nested dispatch preserves transaction and
+`OpExecutor` must demonstrate that nested dispatch preserves transaction and
 subject identity.
