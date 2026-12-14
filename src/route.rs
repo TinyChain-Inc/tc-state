@@ -146,7 +146,7 @@ impl<'a, Txn: OpExecutor> InstanceHandler<'a, Txn> {
                 path = &path[1..];
                 diagnostic = path;
                 if method == Method::Get && observes_member(member, path) {
-                    let handler = Box::new(MemberValue(|| member.clone()));
+                    let handler = Box::new(ReadValue(|| Cow::Borrowed(member)));
                     return call_handler(
                         Some(handler),
                         txn,
@@ -178,7 +178,8 @@ impl<'a, Txn: OpExecutor> InstanceHandler<'a, Txn> {
                         path = &path[1..];
                         let member = State::from(member);
                         let handler = if path.is_empty() && method == Method::Get {
-                            Some(Box::new(MemberValue(move || member)) as Box<dyn Handler<'_, _>>)
+                            Some(Box::new(ReadValue(move || Cow::Owned(member)))
+                                as Box<dyn Handler<'_, _>>)
                         } else {
                             member.route(path)
                         };
@@ -338,6 +339,11 @@ fn route_leaf<'a, Txn: OpExecutor>(
     path: &[PathSegment],
 ) -> Option<Box<dyn Handler<'a, State<Txn>> + 'a>> {
     match state {
+        State::Map(_) | State::Tuple(_) | State::Scalar(Scalar::Value(Value::Tuple(_)))
+            if path.is_empty() =>
+        {
+            Some(Box::new(ReadValue(|| Cow::Borrowed(state))))
+        }
         State::Collection(collection) => collection.route(path),
         State::Chain(chain) => chain.route(path),
         State::Object(object) => object.route(path),
@@ -355,7 +361,7 @@ fn route_leaf<'a, Txn: OpExecutor>(
             if let [name] = path {
                 if let Some(member) = members.get(name.as_str()) {
                     if observes_member(member, &[]) {
-                        return Some(Box::new(MemberValue(move || member.clone())));
+                        return Some(Box::new(ReadValue(move || Cow::Borrowed(member))));
                     }
                 }
             }
@@ -379,19 +385,42 @@ macro_rules! route_handler {
     };
 }
 
-struct MemberValue<F>(F);
+struct ReadValue<F>(F);
 
-impl<'a, Txn, F> Handler<'a, State<Txn>> for MemberValue<F>
+impl<'a, Txn, F> Handler<'a, State<Txn>> for ReadValue<F>
 where
     Txn: OpExecutor,
-    F: FnOnce() -> State<Txn> + Send + 'a,
+    F: FnOnce() -> Cow<'a, State<Txn>> + Send + 'a,
 {
     fn get<'txn>(self: Box<Self>) -> Option<GetHandler<'a, 'txn, State<Txn>>>
     where
         'txn: 'a,
     {
-        Some(Box::new(move |_, _| {
-            Box::pin(async move { Ok((self.0)()) })
+        Some(Box::new(move |_, key| {
+            Box::pin(async move {
+                let state = (self.0)();
+                match (state.as_ref(), key) {
+                    (_, Scalar::Value(Value::None)) => Ok(state.into_owned()),
+                    (State::Map(map), Scalar::Value(Value::String(key))) => {
+                        let id: tc_ir::Id = key.parse().map_err(tc_error::TCError::bad_request)?;
+                        map.get(&id)
+                            .cloned()
+                            .ok_or_else(|| tc_error::TCError::bad_request("map key not found"))
+                    }
+                    (State::Tuple(items), Scalar::Value(Value::Number(i))) => tuple_item(items, i),
+                    (
+                        State::Scalar(Scalar::Value(Value::Tuple(items))),
+                        Scalar::Value(Value::Number(i)),
+                    ) => tuple_item(items, i).map(State::from),
+                    (
+                        State::Map(_)
+                        | State::Tuple(_)
+                        | State::Scalar(Scalar::Value(Value::Tuple(_))),
+                        _,
+                    ) => Err(tc_error::TCError::bad_request("invalid native lookup")),
+                    _ => Ok(state.into_owned()),
+                }
+            })
         }))
     }
 }
@@ -412,9 +441,9 @@ pub fn route_scalar<'a, Txn: OpExecutor>(
         }),
         Scalar::Ref(reference) => match reference.as_ref() {
             tc_ir::TCRef::Op(op) => Box::new(RefHandler(op)),
-            _ => Box::new(MemberValue(move || State::from(scalar.clone()))),
+            _ => Box::new(ReadValue(move || Cow::Owned(State::from(scalar.clone())))),
         },
-        value => Box::new(MemberValue(move || State::from(value.clone()))),
+        value => Box::new(ReadValue(move || Cow::Owned(State::from(value.clone())))),
     }
 }
 
@@ -517,7 +546,6 @@ impl<'a, Txn: OpExecutor> MapRoute<'a, Txn> {
         let [method] = path else { return None };
         match method.as_str() {
             "len" => route_handler!(Length, self.0),
-            "get" => route_handler!(Lookup, self.0),
             "reduce" | "fold" => route_handler!(Fold, self.0),
             _ => None,
         }
@@ -529,7 +557,6 @@ impl<'a, Txn: OpExecutor> TupleRoute<'a, Txn> {
         let [method] = path else { return None };
         match method.as_str() {
             "len" => route_handler!(Length, self.0),
-            "get" => route_handler!(Lookup, self.0),
             "reduce" | "fold" => route_handler!(Fold, self.0),
             "slice" => route_handler!(Slice, self.0),
             "head" => route_handler!(Head, self.0),
@@ -562,25 +589,34 @@ native_handler!(Head, head);
 native_handler!(Tail, tail);
 native_handler!(Slice, slice);
 native_handler!(Concat, concat);
-native_handler!(Lookup, get);
 native_handler!(Fold, fold);
 
 async fn length<Txn: OpExecutor>(
     subject: &State<Txn>,
     _: &Txn,
-    _: Map<State<Txn>>,
+    mut params: Map<State<Txn>>,
 ) -> tc_error::TCResult<State<Txn>> {
-    Ok(State::from(Value::Number(number_general::Number::from(
-        match subject {
-            State::Tuple(items) => items.len(),
-            State::Map(items) => items.len(),
-            _ => {
-                return Err(tc_error::TCError::bad_request(
-                    "expected tuple or map for len",
-                ))
-            }
-        } as u64,
-    ))))
+    let expected = params.remove("expected");
+    let len = match subject {
+        State::Tuple(items) => items.len(),
+        State::Map(items) if expected.is_none() => items.len(),
+        _ => {
+            return Err(tc_error::TCError::bad_request(
+                "expected tuple or map for len",
+            ));
+        }
+    };
+
+    if let Some(expected) = expected {
+        let expected = tuple_index(number(&expected, "expected")?)?;
+        if len != expected {
+            return Err(tc_error::TCError::bad_request(format!(
+                "expected tuple length {expected}, got {len}"
+            )));
+        }
+    }
+
+    Ok(State::from(Value::from(len as u64)))
 }
 
 async fn head<Txn: OpExecutor>(
@@ -700,14 +736,6 @@ impl<'a, Txn: OpExecutor> Handler<'a, State<Txn>> for Render<'a> {
     }
 }
 
-async fn get<Txn: OpExecutor>(
-    subject: &State<Txn>,
-    _: &Txn,
-    mut params: Map<State<Txn>>,
-) -> tc_error::TCResult<State<Txn>> {
-    lookup(subject, value(&take(&mut params, "i")?, "i")?)
-}
-
 async fn fold<Txn: OpExecutor>(
     subject: &State<Txn>,
     txn: &Txn,
@@ -792,31 +820,11 @@ fn tuple_index(index: number_general::Number) -> tc_error::TCResult<usize> {
     usize::try_from(u64::from(index)).map_err(tc_error::TCError::bad_request)
 }
 
-fn lookup<Txn: tc_collection::StorageContext>(
-    state: &State<Txn>,
-    key: &Value,
-) -> tc_error::TCResult<State<Txn>> {
-    match (&state, key) {
-        (State::Tuple(items), Value::Number(index)) => {
-            let index = tuple_index(*index)?;
-            return items
-                .get(index)
-                .cloned()
-                .ok_or_else(|| tc_error::TCError::bad_request("tuple index out of bounds"));
-        }
-        (State::Map(map), Value::String(key)) => {
-            return map
-                .get(&key.parse::<tc_ir::Id>().map_err(|error| {
-                    tc_error::TCError::bad_request(format!("invalid map key: {error}"))
-                })?)
-                .cloned()
-                .ok_or_else(|| tc_error::TCError::bad_request("map key not found"));
-        }
-
-        _ => {}
-    }
-
-    Err(tc_error::TCError::bad_request("invalid native lookup"))
+fn tuple_item<T: Clone>(items: &[T], index: number_general::Number) -> tc_error::TCResult<T> {
+    items
+        .get(tuple_index(index)?)
+        .cloned()
+        .ok_or_else(|| tc_error::TCError::bad_request("tuple index out of bounds"))
 }
 
 fn state_params<Txn: tc_collection::StorageContext>(

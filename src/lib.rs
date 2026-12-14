@@ -18,7 +18,8 @@ pub use self::class::{
     validate_classes, ClassDef, ClassError, ClassInstance, Object, MAX_INHERITANCE_DEPTH,
 };
 pub use self::codec::{
-    decode_state, BTreeType, CollectionType, ObjectType, StateType, TableType, TensorType,
+    BTreeType, CollectionType, ObjectType, StateDecoder, StateType, TableType, TensorType,
+    decode_state, finish_state_tag, read_state,
 };
 pub use self::gateway::{Gateway, OpExecutor};
 pub use self::resolve::{resolve_ref, resolve_scalar as resolve};

@@ -1,11 +1,10 @@
-use pathlink::{path_label, Link, PathLabel};
+use pathlink::{Link, PathLabel, path_label};
 use safecast::TryCastFrom;
 use tc_ir::{Map, OpDef, Public, Route, Scalar};
 use tc_value::Value;
 
+use crate::{ClassDef, ClassInstance, Gateway, Object, OpExecutor, State, state::tests::TestTxn};
 use super::route_scalar;
-use crate::state::tests::TestTxn;
-use crate::{ClassDef, ClassInstance, Gateway, Object, OpExecutor, State};
 
 impl Gateway for TestTxn {
     fn check_write(&self) -> tc_error::TCResult<()> {
@@ -382,8 +381,6 @@ async fn native_values_own_their_operations() {
     assert!(matches!(&slice, State::Tuple(items) if items.len() == 2));
 
     {
-        let subject = &tuple;
-        let lookup_path = ["get".parse().unwrap()];
         for invalid in [
             number_general::Number::from(-1i64),
             0.5.into(),
@@ -391,11 +388,8 @@ async fn native_values_own_their_operations() {
             f64::INFINITY.into(),
             [1., 1.].into(),
         ] {
-            let params = [("i".parse().unwrap(), State::from(Value::Number(invalid)))]
-                .into_iter()
-                .collect();
-
-            let error = subject.route(&lookup_path).unwrap().post().unwrap()(&txn, params)
+            let error = tuple
+                .get(&txn, &[], Scalar::from(Value::Number(invalid)))
                 .await
                 .unwrap_err();
 
@@ -407,11 +401,8 @@ async fn native_values_own_their_operations() {
             1f64.into(),
             [1., 0.].into(),
         ] {
-            let params = [("i".parse().unwrap(), State::from(Value::Number(valid)))]
-                .into_iter()
-                .collect();
-
-            let result = subject.route(&lookup_path).unwrap().post().unwrap()(&txn, params)
+            let result = tuple
+                .get(&txn, &[], Scalar::from(Value::Number(valid)))
                 .await
                 .unwrap();
 
@@ -467,24 +458,27 @@ async fn native_values_own_their_operations() {
     assert!(matches!(result, State::Tuple(items) if items.len() == 2));
 
     let map = State::Map(
-        [("answer".parse().unwrap(), State::from(42_u64))]
+        [("get".parse().unwrap(), State::from(42_u64))]
             .into_iter()
             .collect(),
     );
 
-    let mut params = Map::new();
-    params.insert(
-        "i".parse().unwrap(),
-        State::from(Value::String("answer".into())),
+    let root = State::Map(
+        [("nested".parse().unwrap(), map.clone())]
+            .into_iter()
+            .collect(),
     );
 
-    let get_path = ["get".parse().unwrap()];
-    let handler = map.route(&get_path).expect("map handler");
-    let answer = handler.post().expect("POST handler")(&txn, params)
-        .await
-        .expect("get");
+    for (subject, path) in [(&map, vec![]), (&root, vec!["nested".parse().unwrap()])] {
+        let answer = subject
+            .get(&txn, &path, Scalar::from(Value::from("get")))
+            .await
+            .unwrap();
 
-    assert_eq!(Value::opt_cast_from(answer), Some(Value::from(42_u64)));
+        assert_eq!(Value::opt_cast_from(answer), Some(Value::from(42_u64)));
+        let whole = subject.get(&txn, &path, Scalar::default()).await.unwrap();
+        assert!(matches!(whole, State::Map(items) if items.contains_key("get")));
+    }
 }
 
 #[tokio::test]
@@ -584,6 +578,14 @@ async fn number_routes_use_checked_operations() {
         .unwrap();
 
     assert_eq!(Value::opt_cast_from(result), Some(Value::from(false)));
+
+    let zero = Map::from_iter([("r".parse().unwrap(), State::from(0_u64))]);
+    let error = subject
+        .post(&txn, &["div".parse().unwrap()], zero)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
 
     let subject = State::from(Value::Tuple(vec![Value::from(5_u64)]));
     let params = Map::from_iter([("r".parse().unwrap(), State::Tuple(vec![State::from(5_u64)]))]);

@@ -45,6 +45,53 @@ impl<Txn: tc_collection::StorageContext + std::fmt::Debug> std::fmt::Debug for S
 }
 
 impl<Txn: tc_collection::StorageContext> State<Txn> {
+    /// Retain native inputs, delegating transaction-bound leaves to their owners.
+    pub async fn retain_read(&self, source: &Txn, consumer: &Txn) -> tc_error::TCResult<Self> {
+        Ok(match self {
+            Self::Collection(collection) => {
+                Self::Collection(collection.retain_read(source, consumer).await?)
+            }
+            Self::Map(values) => Self::Map(Self::retain_members(values, source, consumer).await?),
+            Self::Tuple(values) => {
+                let mut retained = Vec::with_capacity(values.len());
+                for state in values {
+                    retained.push(Box::pin(state.retain_read(source, consumer)).await?);
+                }
+
+                Self::Tuple(retained)
+            }
+            Self::Object(object) => match object.as_ref() {
+                Object::Instance(instance) => {
+                    let parent = Box::pin(instance.parent().retain_read(source, consumer)).await?;
+                    let members =
+                        Self::retain_members(instance.members(), source, consumer).await?;
+
+                    Self::from(Object::Instance(crate::ClassInstance::new(
+                        parent,
+                        instance.class().clone(),
+                        members,
+                    )))
+                }
+                Object::Class(_) => self.clone(),
+            },
+            state => state.clone(),
+        })
+    }
+
+    async fn retain_members(
+        values: &Map<Self>,
+        source: &Txn,
+        consumer: &Txn,
+    ) -> tc_error::TCResult<Map<Self>> {
+        let mut retained = Map::new();
+        for (key, state) in values.iter() {
+            let state = Box::pin(state.retain_read(source, consumer)).await?;
+            retained.insert(key.clone(), state);
+        }
+
+        Ok(retained)
+    }
+
     /// Check native composition against the codec's structural allowance.
     /// Collections and Chains retain their separately bounded native owners.
     pub fn within_depth(&self, remaining: usize) -> bool {
@@ -258,12 +305,12 @@ impl<Txn: tc_collection::StorageContext> TryCastFrom<State<Txn>> for Map<State<T
 
 impl<Txn: tc_collection::StorageContext> TryCastFrom<State<Txn>> for Tensor<Txn> {
     fn can_cast_from(state: &State<Txn>) -> bool {
-        matches!(&state, State::Collection(Collection::Tensor(_)))
+        matches!(state, State::Collection(collection) if Self::can_cast_from(collection))
     }
 
     fn opt_cast_from(state: State<Txn>) -> Option<Self> {
         match state {
-            State::Collection(Collection::Tensor(tensor)) => Some(tensor),
+            State::Collection(collection) => Self::opt_cast_from(collection),
             _ => None,
         }
     }
