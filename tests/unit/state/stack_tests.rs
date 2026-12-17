@@ -108,6 +108,15 @@ async fn typed_states_take_precedence_and_invocations_delegate_to_ir() {
 
     assert!(matches!(tuple, State::Tuple(items) if items.is_empty()));
 
+    let map_wire = format!(r#"{{"{}":{{"x":[]}}}}"#, tc_ir::SCALAR_MAP);
+    let map: TestState = decode_json(txn.clone(), map_wire.into_bytes())
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(map, State::Map(items) if matches!(items.get("x"), Some(State::Tuple(t)) if t.is_empty()))
+    );
+
     for (input, accepted) in [
         (
             format!(r#"{{"{string_path}":"https://example.com/"}}"#),
@@ -340,7 +349,7 @@ async fn deep_state_failure_cancellation_and_stream_drop_release_ownership() {
                     };
 
                     let (_root, txn) = TestTxn::new();
-                    let before = Arc::strong_count(&txn.next);
+                    let before = Arc::strong_count(&txn.temp);
                     let held = txn.clone();
                     let mut decoding = Box::pin(async move {
                         if binary {
@@ -360,11 +369,12 @@ async fn deep_state_failure_cancellation_and_stream_drop_release_ownership() {
 
                     drop(decoding);
                     assert!(released.load(Ordering::SeqCst));
-                    assert_eq!(Arc::strong_count(&txn.next), before);
+
+                    assert_eq!(Arc::strong_count(&txn.temp), before);
                 }
 
                 let (_root, txn) = TestTxn::new();
-                let before = Arc::strong_count(&txn.next);
+                let before = Arc::strong_count(&txn.temp);
                 let source = stream::iter([
                     Ok(Bytes::from(prefix.clone())),
                     Err(std::io::Error::other("injected State source failure")),
@@ -385,7 +395,8 @@ async fn deep_state_failure_cancellation_and_stream_drop_release_ownership() {
                 };
 
                 assert!(error.contains("injected State source failure"));
-                assert_eq!(Arc::strong_count(&txn.next), before);
+
+                assert_eq!(Arc::strong_count(&txn.temp), before);
                 let mut malformed = prefix;
                 malformed.push(b'!');
                 let source = stream::iter([Bytes::from(malformed)]);
@@ -400,7 +411,8 @@ async fn deep_state_failure_cancellation_and_stream_drop_release_ownership() {
                 };
 
                 assert!(result.is_err());
-                assert_eq!(Arc::strong_count(&txn.next), before);
+
+                assert_eq!(Arc::strong_count(&txn.temp), before);
             }
         }
 

@@ -1,4 +1,4 @@
-use std::{fmt, future::Future, marker::PhantomData};
+use std::future::Future;
 
 use destream::de::{self, Error as _, FromStream};
 use futures::future::BoxFuture;
@@ -8,8 +8,8 @@ use tc_ir::{Id, Map, Scalar};
 use tc_value::{class::NativeClass, Value};
 
 use crate::{
-    ClassDef, ClassInstance, Object, State,
     codec::class::{ObjectType, StateType},
+    ClassDef, ClassInstance, Object, State,
 };
 
 fn descend<E: de::Error>(remaining: usize) -> Result<usize, E> {
@@ -37,19 +37,22 @@ pub fn decode_state<Txn: StorageContext, D: de::Decoder>(
     remaining: usize,
 ) -> BoxFuture<'_, Result<State<Txn>, D::Error>> {
     // Keep the decoder's recursive future out of its consumers' frames.
-    Box::pin(read_state(
-        &Native::<Txn>(PhantomData),
-        context,
-        decoder,
-        remaining.min(tc_ir::MAX_SCALAR_DEPTH),
-    ))
+    Box::pin(async move {
+        read_state(
+            &Native(context),
+            true,
+            decoder,
+            remaining.min(tc_ir::MAX_SCALAR_DEPTH),
+        )
+        .await
+    })
 }
 
 /// The destination of a format-neutral State traversal. Container outputs are
 /// built incrementally. The collection destination owns its enclosing tag so
 /// it can finish immediately or retain a cursor for a streaming consumer.
+/// Only a collection at the root can take over the stream.
 pub trait StateDecoder<D: de::Decoder>: Sync {
-    type Context: Send;
     type Output: Send;
     type Mapping: Send;
     type Sequence: Send;
@@ -57,13 +60,11 @@ pub trait StateDecoder<D: de::Decoder>: Sync {
 
     fn error(error: D::Error) -> Self::Error;
 
-    fn child(&self, context: &Self::Context, name: impl fmt::Display) -> Self::Context;
-
     fn admit(&self) -> Result<(), Self::Error> {
         Ok(())
     }
 
-    fn scalar(&self, context: Self::Context, value: Scalar) -> Result<Self::Output, Self::Error>;
+    fn scalar(&self, value: Scalar) -> Result<Self::Output, Self::Error>;
 
     fn class(&self, class: ClassDef) -> Result<Self::Output, Self::Error>;
 
@@ -71,7 +72,7 @@ pub trait StateDecoder<D: de::Decoder>: Sync {
 
     fn push(&self, sequence: &mut Self::Sequence, value: Self::Output) -> Result<(), Self::Error>;
 
-    fn tuple(&self, sequence: Self::Sequence) -> Self::Output;
+    fn tuple(&self, sequence: Self::Sequence) -> Result<Self::Output, Self::Error>;
 
     fn mapping(&self) -> Result<Self::Mapping, Self::Error>;
 
@@ -84,11 +85,11 @@ pub trait StateDecoder<D: de::Decoder>: Sync {
         value: Self::Output,
     ) -> Result<(), Self::Error>;
 
-    fn map(&self, map: Self::Mapping) -> Self::Output;
+    fn map(&self, map: Self::Mapping) -> Result<Self::Output, Self::Error>;
 
     fn collection(
         &self,
-        context: Self::Context,
+        root: bool,
         decoder: &mut D,
         class: tc_collection::CollectionType,
         tag: de::Container,
@@ -96,7 +97,6 @@ pub trait StateDecoder<D: de::Decoder>: Sync {
 
     fn instance<'a>(
         &'a self,
-        context: Self::Context,
         decoder: &'a mut D,
         remaining: usize,
     ) -> BoxFuture<'a, Result<Self::Output, Self::Error>>;
@@ -105,7 +105,7 @@ pub trait StateDecoder<D: de::Decoder>: Sync {
 /// Read one State directly into the caller's destination.
 pub async fn read_state<D: de::Decoder, V: StateDecoder<D>>(
     visitor: &V,
-    context: V::Context,
+    root: bool,
     decoder: &mut D,
     remaining: usize,
 ) -> Result<V::Output, V::Error> {
@@ -116,35 +116,36 @@ pub async fn read_state<D: de::Decoder, V: StateDecoder<D>>(
                 .await
                 .map_err(V::error)?;
 
-            visitor.scalar(context, Scalar::from(value))
+            visitor.scalar(Scalar::from(value))
         }
-        de::Kind::Seq => tuple(visitor, context, decoder, remaining).await,
+        de::Kind::Seq => tuple(visitor, decoder, remaining).await,
         de::Kind::Map => {
             let mut cursor = decoder
                 .open_container(de::Kind::Map, None)
                 .await
                 .map_err(V::error)?;
 
-            if cursor.slot() == de::Slot::End {
-                descend::<D::Error>(remaining).map_err(V::error)?;
-                return visitor.mapping().map(|map| visitor.map(map));
-            }
+            let first = if cursor.slot() == de::Slot::End {
+                None
+            } else {
+                let key = String::from_stream((), decoder).await.map_err(V::error)?;
+                decoder.finish_child(&mut cursor).await.map_err(V::error)?;
+                match key.parse::<Id>() {
+                    Ok(id) => Some(id),
+                    Err(_) => {
+                        return Box::pin(tagged(visitor, root, decoder, cursor, key, remaining))
+                            .await
+                    }
+                }
+            };
 
-            let key = String::from_stream((), decoder).await.map_err(V::error)?;
-            decoder.finish_child(&mut cursor).await.map_err(V::error)?;
-            match key.parse::<Id>() {
-                Ok(id) => Box::pin(map(visitor, context, decoder, cursor, id, remaining))
-                    .await
-                    .map(|map| visitor.map(map)),
-                Err(_) => Box::pin(tagged(visitor, context, decoder, cursor, key, remaining)).await,
-            }
+            visitor.map(map(visitor, decoder, cursor, first, remaining).await?)
         }
     }
 }
 
 async fn tuple<D: de::Decoder, V: StateDecoder<D>>(
     visitor: &V,
-    context: V::Context,
     decoder: &mut D,
     remaining: usize,
 ) -> Result<V::Output, V::Error> {
@@ -155,54 +156,51 @@ async fn tuple<D: de::Decoder, V: StateDecoder<D>>(
         .map_err(V::error)?;
 
     let mut values = visitor.sequence()?;
-    let mut index = 0usize;
 
     while cursor.slot() != de::Slot::End {
-        let child = visitor.child(&context, index);
-        let value = Box::pin(read_state(visitor, child, decoder, remaining)).await?;
+        let value = Box::pin(read_state(visitor, false, decoder, remaining)).await?;
         decoder.finish_child(&mut cursor).await.map_err(V::error)?;
         visitor.push(&mut values, value)?;
-        index += 1;
     }
 
-    Ok(visitor.tuple(values))
+    visitor.tuple(values)
 }
 
 async fn map<D: de::Decoder, V: StateDecoder<D>>(
     visitor: &V,
-    context: V::Context,
     decoder: &mut D,
     mut cursor: de::Container,
-    mut id: Id,
+    mut first: Option<Id>,
     remaining: usize,
 ) -> Result<V::Mapping, V::Error> {
     let remaining = descend::<D::Error>(remaining).map_err(V::error)?;
     let mut values = visitor.mapping()?;
 
-    loop {
+    while cursor.slot() != de::Slot::End {
+        let id = if let Some(id) = first.take() {
+            id
+        } else {
+            let key = String::from_stream((), decoder).await.map_err(V::error)?;
+            decoder.finish_child(&mut cursor).await.map_err(V::error)?;
+            key.parse()
+                .map_err(|error| V::error(D::Error::custom(error)))?
+        };
+
         if visitor.contains(&values, &id)? {
             return Err(V::error(D::Error::custom("duplicate state map member")));
         }
 
-        let child = visitor.child(&context, id.as_str());
-        let value = Box::pin(read_state(visitor, child, decoder, remaining)).await?;
+        let value = Box::pin(read_state(visitor, false, decoder, remaining)).await?;
         decoder.finish_child(&mut cursor).await.map_err(V::error)?;
         visitor.insert(&mut values, id, value)?;
-        if cursor.slot() == de::Slot::End {
-            return Ok(values);
-        }
-
-        let key = String::from_stream((), decoder).await.map_err(V::error)?;
-        decoder.finish_child(&mut cursor).await.map_err(V::error)?;
-        id = key
-            .parse()
-            .map_err(|error| V::error(D::Error::custom(error)))?;
     }
+
+    Ok(values)
 }
 
 async fn tagged<D: de::Decoder, V: StateDecoder<D>>(
     visitor: &V,
-    context: V::Context,
+    root: bool,
     decoder: &mut D,
     mut cursor: de::Container,
     key: String,
@@ -212,6 +210,14 @@ async fn tagged<D: de::Decoder, V: StateDecoder<D>>(
     let class = path.as_deref().and_then(StateType::from_path);
 
     let state = match class {
+        Some(StateType::Map) => {
+            let members = decoder
+                .open_container(de::Kind::Map, None)
+                .await
+                .map_err(V::error)?;
+
+            visitor.map(map(visitor, decoder, members, None, remaining).await?)?
+        }
         Some(StateType::Tuple) => {
             if decoder.peek_kind().await.map_err(V::error)? != de::Kind::Seq {
                 return Err(V::error(D::Error::custom(
@@ -219,10 +225,10 @@ async fn tagged<D: de::Decoder, V: StateDecoder<D>>(
                 )));
             }
 
-            Box::pin(tuple(visitor, context, decoder, remaining)).await?
+            Box::pin(tuple(visitor, decoder, remaining)).await?
         }
         Some(StateType::Collection(class)) => {
-            return Box::pin(visitor.collection(context, decoder, class, cursor)).await;
+            return Box::pin(visitor.collection(root, decoder, class, cursor)).await;
         }
         Some(StateType::Scalar(_)) | None => {
             return Box::pin(tc_ir::decode_scalar_entry(
@@ -230,7 +236,7 @@ async fn tagged<D: de::Decoder, V: StateDecoder<D>>(
             ))
             .await
             .map_err(V::error)
-            .and_then(|value| visitor.scalar(context, value));
+            .and_then(|value| visitor.scalar(value));
         }
         Some(StateType::Object(ObjectType::Class)) => {
             let remaining = descend::<D::Error>(remaining).map_err(V::error)?;
@@ -242,7 +248,7 @@ async fn tagged<D: de::Decoder, V: StateDecoder<D>>(
         }
         Some(StateType::Object(ObjectType::Instance)) => {
             let remaining = descend::<D::Error>(remaining).map_err(V::error)?;
-            visitor.instance(context, decoder, remaining).await?
+            visitor.instance(decoder, remaining).await?
         }
     };
 
@@ -253,10 +259,9 @@ async fn tagged<D: de::Decoder, V: StateDecoder<D>>(
     Ok(state)
 }
 
-struct Native<Txn>(PhantomData<fn() -> Txn>);
+struct Native<Txn>(Txn);
 
 impl<Txn: StorageContext, D: de::Decoder> StateDecoder<D> for Native<Txn> {
-    type Context = Txn;
     type Output = State<Txn>;
     type Mapping = Map<State<Txn>>;
     type Sequence = Vec<State<Txn>>;
@@ -266,11 +271,7 @@ impl<Txn: StorageContext, D: de::Decoder> StateDecoder<D> for Native<Txn> {
         error
     }
 
-    fn child(&self, context: &Txn, name: impl fmt::Display) -> Txn {
-        context.subcontext(name.to_string())
-    }
-
-    fn scalar(&self, _context: Txn, value: Scalar) -> Result<Self::Output, Self::Error> {
+    fn scalar(&self, value: Scalar) -> Result<Self::Output, Self::Error> {
         Ok(State::from(value))
     }
 
@@ -288,8 +289,8 @@ impl<Txn: StorageContext, D: de::Decoder> StateDecoder<D> for Native<Txn> {
         Ok(())
     }
 
-    fn tuple(&self, sequence: Self::Sequence) -> Self::Output {
-        State::Tuple(sequence)
+    fn tuple(&self, sequence: Self::Sequence) -> Result<Self::Output, Self::Error> {
+        Ok(State::Tuple(sequence))
     }
 
     fn mapping(&self) -> Result<Self::Mapping, Self::Error> {
@@ -310,19 +311,23 @@ impl<Txn: StorageContext, D: de::Decoder> StateDecoder<D> for Native<Txn> {
         Ok(())
     }
 
-    fn map(&self, map: Self::Mapping) -> Self::Output {
-        State::Map(map)
+    fn map(&self, map: Self::Mapping) -> Result<Self::Output, Self::Error> {
+        Ok(State::Map(map))
     }
 
     async fn collection(
         &self,
-        context: Txn,
+        _root: bool,
         decoder: &mut D,
         class: tc_collection::CollectionType,
         mut tag: de::Container,
     ) -> Result<Self::Output, Self::Error> {
-        let collection =
-            Box::pin(tc_collection::decode_collection(class, context, decoder)).await?;
+        let collection = Box::pin(tc_collection::decode_collection(
+            class,
+            self.0.clone(),
+            decoder,
+        ))
+        .await?;
 
         finish_state_tag(decoder, &mut tag).await?;
         Ok(State::Collection(collection))
@@ -330,24 +335,23 @@ impl<Txn: StorageContext, D: de::Decoder> StateDecoder<D> for Native<Txn> {
 
     fn instance<'a>(
         &'a self,
-        context: Txn,
         decoder: &'a mut D,
         remaining: usize,
     ) -> BoxFuture<'a, Result<Self::Output, Self::Error>> {
-        Box::pin(instance(context, decoder, remaining))
+        Box::pin(instance(self, decoder, remaining))
     }
 }
 
 // Keep the delimiter future out of every enclosing instance's polling frame.
 // Both this helper and its child decoder are boxed at recursive boundaries.
 async fn state_field<Txn: StorageContext, D: de::Decoder>(
-    context: Txn,
+    native: &Native<Txn>,
     decoder: &mut D,
     sequence: &mut de::Container,
     remaining: usize,
 ) -> Result<State<Txn>, D::Error> {
     require_field::<D::Error>(sequence, 0)?;
-    let value = decode_state(context, decoder, remaining).await?;
+    let value = Box::pin(read_state(native, false, decoder, remaining)).await?;
     decoder.finish_child(sequence).await?;
     Ok(value)
 }
@@ -372,7 +376,7 @@ async fn class_field<D: de::Decoder>(
 }
 
 async fn members_field<Txn: StorageContext, D: de::Decoder>(
-    context: Txn,
+    native: &Native<Txn>,
     decoder: &mut D,
     sequence: &mut de::Container,
     remaining: usize,
@@ -382,23 +386,8 @@ async fn members_field<Txn: StorageContext, D: de::Decoder>(
         return Err(de::Error::custom("expected a TinyChain state map"));
     }
 
-    let mut cursor = decoder.open_container(de::Kind::Map, None).await?;
-    let members = if cursor.slot() == de::Slot::End {
-        descend::<D::Error>(remaining)?;
-        Map::new()
-    } else {
-        let key = String::from_stream((), decoder).await?;
-        decoder.finish_child(&mut cursor).await?;
-        Box::pin(map(
-            &Native::<Txn>(PhantomData),
-            context,
-            decoder,
-            cursor,
-            key.parse().map_err(de::Error::custom)?,
-            remaining,
-        ))
-        .await?
-    };
+    let cursor = decoder.open_container(de::Kind::Map, None).await?;
+    let members = map(native, decoder, cursor, None, remaining).await?;
 
     decoder.finish_child(sequence).await?;
     if sequence.slot() != de::Slot::End {
@@ -409,27 +398,15 @@ async fn members_field<Txn: StorageContext, D: de::Decoder>(
 }
 
 async fn instance<Txn: StorageContext, D: de::Decoder>(
-    context: Txn,
+    native: &Native<Txn>,
     decoder: &mut D,
     remaining: usize,
 ) -> Result<State<Txn>, D::Error> {
     let mut cursor = decoder.open_container(de::Kind::Seq, Some(3)).await?;
-    let parent = Box::pin(state_field(
-        context.subcontext("parent"),
-        decoder,
-        &mut cursor,
-        remaining,
-    ))
-    .await?;
+    let parent = Box::pin(state_field(native, decoder, &mut cursor, remaining)).await?;
 
     let class = Box::pin(class_field(decoder, &mut cursor, remaining)).await?;
-    let members = Box::pin(members_field(
-        context.subcontext("members"),
-        decoder,
-        &mut cursor,
-        remaining,
-    ))
-    .await?;
+    let members = Box::pin(members_field(native, decoder, &mut cursor, remaining)).await?;
 
     Ok(State::from(Object::Instance(ClassInstance::new(
         parent, class, members,

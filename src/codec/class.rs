@@ -14,6 +14,7 @@ const LABEL_INSTANCE: Label = label("instance");
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StateType {
     Scalar(ValueType),
+    Map,
     Tuple,
     Collection(CollectionType),
     Object(ObjectType),
@@ -45,6 +46,10 @@ impl<D: Digest> Hash<D> for &StateType {
 
 impl NativeClass for StateType {
     fn from_path(path: &[PathSegment]) -> Option<Self> {
+        if path == &tc_ir::SCALAR_MAP[..] {
+            return Some(Self::Map);
+        }
+
         if path == &tc_ir::SCALAR_TUPLE[..] {
             return Some(Self::Tuple);
         }
@@ -70,6 +75,7 @@ impl NativeClass for StateType {
     fn path(&self) -> PathBuf {
         match self {
             Self::Scalar(value_type) => value_type.path(),
+            Self::Map => tc_ir::SCALAR_MAP.into(),
             Self::Tuple => tc_ir::SCALAR_TUPLE.into(),
             Self::Collection(collection_type) => collection_type.path(),
             Self::Object(object_type) => PathBuf::from(OBJECT_PREFIX).append(match object_type {

@@ -1,22 +1,16 @@
-use std::borrow::Cow;
-use std::collections::HashMap;
-use std::future::Future;
-use std::sync::Arc;
+use std::{borrow::Cow, collections::HashMap, future::Future, sync::Arc};
 
+use futures::{
+    stream::{self, BoxStream},
+    StreamExt, TryStreamExt,
+};
 use pathlink::Link;
 use safecast::{CastInto, TryCastFrom};
-use tc_collection::{tensor::Tensor, TensorType};
 use tc_error::{TCError, TCResult};
-use tc_ir::{
-    After, Cond, ForEach, Id, Map, OpDef, OpRef, Public, Scalar, ScalarRoutes, Subject, TCRef,
-    While,
-};
-use tc_value::{class::NativeClass, Value};
+use tc_ir::{After, Cond, ForEach, Id, Map, OpDef, OpRef, Public, Scalar, Subject, TCRef, While};
+use tc_value::Value;
 
-use super::{
-    state::{items, Items},
-    OpExecutor, State,
-};
+use super::{state::items, NativeRoutes, OpExecutor, State};
 
 enum Target<'a, Txn: OpExecutor> {
     Link(Link),
@@ -31,18 +25,37 @@ impl<'a, Txn: OpExecutor> Target<'a, Txn> {
     ) -> TCResult<Self> {
         Ok(match subject {
             Subject::Link(link) => Self::Link(link),
-            Subject::Ref(id, suffix) if id.as_str() == "self" => Self::Borrowed(
-                receiver.ok_or_else(|| TCError::bad_request("OpDef has $self but no scope"))?,
-                suffix,
-            ),
-            Subject::Ref(id, suffix) => Self::Borrowed(
-                values
-                    .get(id.as_str())
-                    .ok_or_else(|| TCError::not_found(format!("unknown id ${}", id.as_str())))?,
-                suffix,
-            ),
+            Subject::Ref(id, suffix) => {
+                Self::Borrowed(lookup(id.as_str(), values, receiver)?, suffix)
+            }
         })
     }
+}
+
+fn lookup<'a, Txn: OpExecutor>(
+    id: &str,
+    values: &'a HashMap<Id, State<Txn>>,
+    receiver: Option<&'a State<Txn>>,
+) -> TCResult<&'a State<Txn>> {
+    if id == "self" {
+        receiver.ok_or_else(|| TCError::bad_request("OpDef has $self but no scope"))
+    } else {
+        values
+            .get(id)
+            .ok_or_else(|| TCError::not_found(format!("unknown id ${id}")))
+    }
+}
+
+macro_rules! dispatch {
+    ($target:expr, $txn:expr, $method:ident, $($arg:expr),+) => {
+        match $target {
+            Target::Link(link) if is_state_link(&link) => {
+                NativeRoutes::<Txn>::default().$method($txn, &link.path()[1..], $($arg),+).await
+            }
+            Target::Link(link) => $txn.$method(link, $($arg),+).await,
+            Target::Borrowed(state, suffix) => state.$method($txn, suffix.as_ref(), $($arg),+).await,
+        }
+    };
 }
 
 enum Frame<'a, Txn: OpExecutor> {
@@ -52,12 +65,13 @@ enum Frame<'a, Txn: OpExecutor> {
         Id,
         Map<State<Txn>>,
     ),
-    Get(Target<'a, Txn>),
+    Get {
+        target: Target<'a, Txn>,
+        computed: bool,
+    },
     Delete(Target<'a, Txn>),
     PutKey(Target<'a, Txn>, Scalar),
     PutValue(Target<'a, Txn>, Scalar),
-    TensorKey(Scalar),
-    TensorValue(State<Txn>),
     Post(Target<'a, Txn>),
     Cond(Scalar, Scalar),
     After(Scalar),
@@ -66,7 +80,7 @@ enum Frame<'a, Txn: OpExecutor> {
     WhileState(OpDef, OpDef),
     WhileTest(OpDef, OpDef, State<Txn>),
     ForItems(Scalar, Id),
-    ForOp(Items<'static, Txn>, Id),
+    ForOp(BoxStream<'static, TCResult<State<Txn>>>, Id),
 }
 
 // The explicit Send contract breaks trait-inference cycles through OpExecutor.
@@ -87,10 +101,16 @@ where
         let mut frames = Vec::new();
         let mut current = scalar;
         let receiver = subject.map(Arc::as_ref);
+        // Only descent grows the stack. Replacing a popped frame always fits.
         loop {
-            frames.try_reserve(2).map_err(|err| {
-                TCError::internal(format!("cannot reserve resolution frames: {err}"))
-            })?;
+            let mut push = |frame| -> TCResult<()> {
+                frames.try_reserve(1).map_err(|err| {
+                    TCError::internal(format!("cannot reserve resolution frame: {err}"))
+                })?;
+
+                frames.push(frame);
+                Ok(())
+            };
 
             let mut value = match current {
                 Scalar::Value(value) => State::from(value),
@@ -98,7 +118,7 @@ where
                 Scalar::Tuple(items) => {
                     let mut remaining = items.into_iter();
                     if let Some(next) = remaining.next() {
-                        frames.push(Frame::Tuple(remaining, Vec::new()));
+                        push(Frame::Tuple(remaining, Vec::new()))?;
                         current = next;
                         continue;
                     }
@@ -108,7 +128,7 @@ where
                 Scalar::Map(items) => {
                     let mut remaining = items.into_iter();
                     if let Some((key, next)) = remaining.next() {
-                        frames.push(Frame::Map(remaining, key, Map::new()));
+                        push(Frame::Map(remaining, key, Map::new()))?;
                         current = next;
                         continue;
                     }
@@ -116,42 +136,32 @@ where
                     State::Map(Map::new())
                 }
                 Scalar::Ref(reference) => match *reference {
-                    TCRef::Id(id) if id.as_str() == "self" => receiver
-                        .cloned()
-                        .ok_or_else(|| TCError::bad_request("OpDef has $self but no scope"))?,
-                    TCRef::Id(id) => values.get(id.as_str()).cloned().ok_or_else(|| {
-                        TCError::not_found(format!("unknown id ${}", id.as_str()))
-                    })?,
+                    TCRef::Id(id) => lookup(id.as_str(), values, receiver)?.clone(),
                     TCRef::Op(op) => {
                         match op {
                             OpRef::Get((subject, key)) => {
-                                frames.push(Frame::Get(Target::new(subject, values, receiver)?));
+                                push(Frame::Get {
+                                    target: Target::new(subject, values, receiver)?,
+                                    computed: matches!(key, Scalar::Ref(_)),
+                                })?;
+
                                 current = key;
                             }
                             OpRef::Delete((subject, key)) => {
-                                frames.push(Frame::Delete(Target::new(subject, values, receiver)?));
+                                push(Frame::Delete(Target::new(subject, values, receiver)?))?;
 
                                 current = key;
                             }
                             OpRef::Put((subject, key, value)) => {
-                                let target = Target::new(subject, values, receiver)?;
-                                // Only a local Tensor literal consumes two native State arguments.
-                                let frame = match &target {
-                                    Target::Link(link)
-                                        if link.host().is_none()
-                                            && TensorType::from_path(link.path()).is_some() =>
-                                    {
-                                        Frame::TensorKey(value)
-                                    }
-                                    _ => Frame::PutKey(target, value),
-                                };
-
-                                frames.push(frame);
+                                push(Frame::PutKey(
+                                    Target::new(subject, values, receiver)?,
+                                    value,
+                                ))?;
 
                                 current = key;
                             }
                             OpRef::Post((subject, params)) => {
-                                frames.push(Frame::Post(Target::new(subject, values, receiver)?));
+                                push(Frame::Post(Target::new(subject, values, receiver)?))?;
                                 current = Scalar::Map(params);
                             }
                         }
@@ -165,13 +175,23 @@ where
                             or_else,
                         } = *cond;
 
-                        frames.push(Frame::Cond(then, or_else));
+                        push(Frame::Cond(then, or_else))?;
                         current = Scalar::from(cond);
                         continue;
                     }
                     TCRef::After(after) => {
                         let After { when, then } = *after;
-                        frames.push(Frame::After(then));
+                        // A resolved dependency has already run. Check its binding
+                        // without copying a potentially large discarded result.
+                        if let Scalar::Ref(reference) = &when {
+                            if let TCRef::Id(id) = reference.as_ref() {
+                                lookup(id.as_str(), values, receiver)?;
+                                current = then;
+                                continue;
+                            }
+                        }
+
+                        push(Frame::After(then))?;
                         current = when;
                         continue;
                     }
@@ -182,7 +202,7 @@ where
                             state,
                         } = *while_ref;
 
-                        frames.push(Frame::WhileCond(closure, state));
+                        push(Frame::WhileCond(closure, state))?;
                         current = cond;
                         continue;
                     }
@@ -193,7 +213,7 @@ where
                             item_name,
                         } = *for_each;
 
-                        frames.push(Frame::ForItems(op, item_name));
+                        push(Frame::ForItems(op, item_name))?;
                         current = items;
                         continue;
                     }
@@ -226,17 +246,20 @@ where
 
                         value = State::Map(out);
                     }
-                    Frame::Get(target) => {
+                    Frame::Get { target, computed } => {
                         let key = Scalar::try_cast_from(value, |_| {
                             TCError::bad_request("expected scalar GET key")
                         })?;
 
-                        value = match target {
-                            Target::Link(link) => get_link(txn, link, key).await?,
-                            Target::Borrowed(state, suffix) => {
-                                state.get(txn, suffix.as_ref(), key).await?
+                        // A literal null denotes an unkeyed read. A failed index
+                        // expression must never turn into a whole-container read.
+                        if computed && matches!(key, Scalar::Value(Value::None)) {
+                            if let Target::Borrowed(state, suffix) = &target {
+                                super::route::check_null_index(state, suffix.as_ref())?;
                             }
-                        };
+                        }
+
+                        value = dispatch!(target, txn, get, key)?;
                     }
                     Frame::Delete(target) => {
                         let key = Scalar::try_cast_from(value, |_| {
@@ -244,13 +267,8 @@ where
                         })?;
 
                         txn.check_write()?;
-                        value = match target {
-                            Target::Link(link) => delete_link(txn, link, key).await?,
-                            Target::Borrowed(state, suffix) => {
-                                state.delete(txn, suffix.as_ref(), key).await?;
-                                State::default()
-                            }
-                        };
+                        dispatch!(target, txn, delete, key)?;
+                        value = State::default();
                     }
                     Frame::PutKey(target, next) => {
                         let key = Scalar::try_cast_from(value, |_| {
@@ -263,39 +281,16 @@ where
                     }
                     Frame::PutValue(target, key) => {
                         txn.check_write()?;
-                        match target {
-                            Target::Link(link) if is_state_link(&link) => {
-                                let routes = ScalarRoutes::<State<Txn>>::default();
-                                routes.put(txn, &link.path()[1..], key, value).await?;
-                            }
-                            Target::Link(link) => txn.put(link, key, value).await?,
-                            Target::Borrowed(state, suffix) => {
-                                state.put(txn, suffix.as_ref(), key, value).await?;
-                            }
-                        }
+                        dispatch!(target, txn, put, key, value)?;
 
                         value = State::default();
-                    }
-                    Frame::TensorKey(next) => {
-                        frames.push(Frame::TensorValue(value));
-                        current = next;
-                        break;
-                    }
-                    Frame::TensorValue(key) => {
-                        let tensor = Tensor::from_literal(txn, key, value).await?;
-                        value = State::from(crate::Collection::Tensor(tensor));
                     }
                     Frame::Post(target) => {
                         let State::Map(params) = value else {
                             unreachable!("resolved POST parameter map")
                         };
 
-                        value = match target {
-                            Target::Link(link) => post_link(txn, link, params).await?,
-                            Target::Borrowed(state, suffix) => {
-                                state.post(txn, suffix.as_ref(), params).await?
-                            }
-                        };
+                        value = dispatch!(target, txn, post, params)?;
                     }
                     Frame::After(next) => {
                         drop(value);
@@ -358,15 +353,25 @@ where
                         }
                     },
                     Frame::ForItems(op, name) => {
-                        let items = items(Cow::Owned(value), "for_each")?;
+                        let items = match value {
+                            State::Collection(source) => source
+                                .into_items(txn.clone())
+                                .await?
+                                .map_ok(State::from)
+                                .boxed(),
+                            other => {
+                                stream::iter(items(Cow::Owned(other), "for_each")?.map(Ok)).boxed()
+                            }
+                        };
+
                         frames.push(Frame::ForOp(items, name));
                         current = op;
                         break;
                     }
-                    Frame::ForOp(items, name) => {
+                    Frame::ForOp(mut items, name) => {
                         let op = state_to_opdef(value)?;
                         value = State::default();
-                        for item in items {
+                        while let Some(item) = items.try_next().await? {
                             let mut params = Map::new();
                             params.insert(name.clone(), item);
                             value = txn
@@ -429,39 +434,6 @@ fn is_state_link(link: &Link) -> bool {
             .path()
             .first()
             .is_some_and(|segment| segment.as_str() == "state")
-}
-
-async fn get_link<Txn: OpExecutor>(txn: &Txn, link: Link, key: Scalar) -> TCResult<State<Txn>> {
-    if is_state_link(&link) {
-        let routes = ScalarRoutes::<State<Txn>>::default();
-        routes.get(txn, &link.path()[1..], key).await
-    } else {
-        txn.get(link, key).await
-    }
-}
-
-async fn post_link<Txn: OpExecutor>(
-    txn: &Txn,
-    link: Link,
-    params: Map<State<Txn>>,
-) -> TCResult<State<Txn>> {
-    if is_state_link(&link) {
-        let routes = ScalarRoutes::<State<Txn>>::default();
-        routes.post(txn, &link.path()[1..], params).await
-    } else {
-        txn.post(link, params).await
-    }
-}
-
-async fn delete_link<Txn: OpExecutor>(txn: &Txn, link: Link, key: Scalar) -> TCResult<State<Txn>> {
-    if is_state_link(&link) {
-        let routes = ScalarRoutes::<State<Txn>>::default();
-        routes.delete(txn, &link.path()[1..], key).await?;
-    } else {
-        txn.delete(link, key).await?;
-    }
-
-    Ok(State::default())
 }
 
 fn while_params<Txn: tc_collection::StorageContext>(

@@ -1,6 +1,6 @@
-use std::collections::btree_map;
-use std::vec;
+use std::{collections::btree_map, vec};
 
+use tc_collection::{collection::CollectionSchema, CollectionType, StorageContext};
 use tc_error::{TCError, TCResult};
 use tc_ir::{Id, IntoView, Map, Scalar};
 
@@ -26,7 +26,75 @@ pub enum StateView {
     Object(Box<ObjectView>),
 }
 
-enum Frame<Txn: tc_collection::StorageContext> {
+/// Borrowed inspection of a State node. Traversal and retention consume the
+/// node. The caller supplies retention and owns the resulting handle's scope.
+pub struct StateNode<'a, Txn: StorageContext, R> {
+    state: &'a State<Txn>,
+    retain: &'a dyn Fn(&State<Txn>) -> TCResult<R>,
+}
+
+impl<'a, Txn: StorageContext, R> StateNode<'a, Txn, R> {
+    pub fn new(state: &'a State<Txn>, retain: &'a dyn Fn(&State<Txn>) -> TCResult<R>) -> Self {
+        Self { state, retain }
+    }
+
+    pub fn into_entries(self) -> Result<impl Iterator<Item = (&'a Id, Self)>, Self> {
+        let State::Map(map) = self.state else {
+            return Err(self);
+        };
+
+        Ok(map
+            .iter()
+            .map(move |(key, state)| (key, Self { state, ..self })))
+    }
+
+    pub fn into_elements(self) -> Result<impl Iterator<Item = Self>, Self> {
+        let State::Tuple(tuple) = self.state else {
+            return Err(self);
+        };
+
+        Ok(tuple.iter().map(move |state| Self { state, ..self }))
+    }
+
+    pub fn scalar(&self) -> Option<&'a Scalar> {
+        match self.state {
+            State::Scalar(scalar) => Some(scalar),
+            _ => None,
+        }
+    }
+
+    pub fn class(&self) -> Option<&'a ClassDef> {
+        match self.state {
+            State::Object(object) => match object.as_ref() {
+                Object::Class(class) => Some(class),
+                Object::Instance(_) => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn collection_class(&self) -> Option<CollectionType> {
+        match self.state {
+            State::Collection(collection) => Some(collection.class()),
+            State::Chain(chain) => Some(chain.class()),
+            _ => None,
+        }
+    }
+
+    pub fn collection_schema(&self) -> TCResult<Option<CollectionSchema>> {
+        match self.state {
+            State::Collection(collection) => collection.schema().map(Some),
+            State::Chain(chain) => chain.schema().map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn retain(self) -> TCResult<R> {
+        (self.retain)(self.state)
+    }
+}
+
+enum Frame<Txn: StorageContext> {
     Tuple {
         remaining: vec::IntoIter<State<Txn>>,
         values: Vec<StateView>,
@@ -49,17 +117,25 @@ enum Frame<Txn: tc_collection::StorageContext> {
     },
 }
 
-async fn state_view<Txn>(state: State<Txn>, txn: Txn) -> TCResult<StateView>
+fn push_frame<Txn: StorageContext>(
+    frames: &mut Vec<Frame<Txn>>,
+    frame: Frame<Txn>,
+) -> TCResult<()> {
+    frames
+        .try_reserve(1)
+        .map_err(|error| TCError::internal(format!("cannot reserve view frames: {error}")))?;
+
+    frames.push(frame);
+    Ok(())
+}
+
+async fn state_view<Txn>(state: State<Txn>, txn: &Txn) -> TCResult<StateView>
 where
-    Txn: tc_collection::StorageContext + 'static,
+    Txn: StorageContext + 'static,
 {
     let mut frames = Vec::new();
     let mut current = state;
     loop {
-        frames
-            .try_reserve(1)
-            .map_err(|error| TCError::internal(format!("cannot reserve view frames: {error}")))?;
-
         let mut view = match current {
             State::Scalar(scalar) => StateView::Scalar(scalar),
             State::Collection(collection) => {
@@ -69,10 +145,13 @@ where
             State::Tuple(items) => {
                 let mut remaining = items.into_iter();
                 if let Some(next) = remaining.next() {
-                    frames.push(Frame::Tuple {
-                        remaining,
-                        values: Vec::new(),
-                    });
+                    push_frame(
+                        &mut frames,
+                        Frame::Tuple {
+                            remaining,
+                            values: Vec::new(),
+                        },
+                    )?;
 
                     current = next;
                     continue;
@@ -83,11 +162,14 @@ where
             State::Map(items) => {
                 let mut remaining = items.into_iter();
                 if let Some((key, next)) = remaining.next() {
-                    frames.push(Frame::Map {
-                        remaining,
-                        key,
-                        values: Map::new(),
-                    });
+                    push_frame(
+                        &mut frames,
+                        Frame::Map {
+                            remaining,
+                            key,
+                            values: Map::new(),
+                        },
+                    )?;
 
                     current = next;
                     continue;
@@ -99,10 +181,13 @@ where
                 Object::Class(class) => StateView::Object(Box::new(ObjectView::Class(class))),
                 Object::Instance(instance) => {
                     let (parent, class, members) = instance.into_parts();
-                    frames.push(Frame::InstanceParent {
-                        class: Box::new(class),
-                        members,
-                    });
+                    push_frame(
+                        &mut frames,
+                        Frame::InstanceParent {
+                            class: Box::new(class),
+                            members,
+                        },
+                    )?;
 
                     current = parent;
                     continue;
@@ -207,12 +292,12 @@ where
 
 impl<Txn> IntoView for State<Txn>
 where
-    Txn: tc_collection::StorageContext + 'static,
+    Txn: StorageContext + 'static,
 {
     type Txn = Txn;
     type View = StateView;
     async fn into_view(self, txn: Txn) -> TCResult<Self::View> {
-        state_view(self, txn.clone())
+        state_view(self, &txn)
             .await
             .map_err(|error| txn.storage_error(error))
     }

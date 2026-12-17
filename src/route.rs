@@ -1,19 +1,37 @@
 //! Native public routing for universal state and user-defined objects.
 
-use std::borrow::Cow;
-use std::collections::btree_map::Entry;
-use std::fmt;
+use std::{borrow::Cow, collections::btree_map::Entry, fmt};
 
 use number_general::{IntType, NumberClass, UIntType};
 use pathlink::{Path, PathSegment};
 use safecast::TryCastFrom;
 use tc_ir::{
     DeleteHandler, GetHandler, Handler, HandlerFuture, Map, Method, OpDef, PostHandler, PutHandler,
-    Route, Scalar,
+    Route, Scalar, ScalarRoutes,
 };
 use tc_value::{string::TCStringExt, Value};
 
-use super::{state::items, ClassDef, ClassInstance, Object, OpExecutor, State};
+use super::{
+    state::{items, tuple_items},
+    ClassDef, ClassInstance, Object, OpExecutor, State,
+};
+
+/// Built-in routes beneath the native state namespace.
+pub struct NativeRoutes<Txn: OpExecutor>(ScalarRoutes<State<Txn>>);
+
+impl<Txn: OpExecutor> Default for NativeRoutes<Txn> {
+    fn default() -> Self {
+        Self(ScalarRoutes::default())
+    }
+}
+
+impl<Txn: OpExecutor> Route<State<Txn>> for NativeRoutes<Txn> {
+    fn route<'a>(&'a self, path: &[PathSegment]) -> Option<Box<dyn Handler<'a, State<Txn>> + 'a>> {
+        self.0
+            .route(path)
+            .or_else(|| tc_collection::route::route_class(path))
+    }
+}
 
 impl<'a, Txn> Handler<'a, State<Txn>> for &'a ClassDef
 where
@@ -334,15 +352,67 @@ fn descend<'a, 'p, Txn: tc_collection::StorageContext>(
     (state, path)
 }
 
+pub(super) fn check_null_index<Txn: OpExecutor>(
+    state: &State<Txn>,
+    path: &[PathSegment],
+) -> tc_error::TCResult<()> {
+    let (state, path) = descend(state, path);
+    let target = match (state, path) {
+        (state, []) => Some(state),
+        (State::Map(map), [name]) => map.get(name.as_str()),
+        _ => None,
+    };
+
+    match target {
+        Some(State::Map(_) | State::Tuple(_) | State::Scalar(Scalar::Value(Value::Tuple(_)))) => {
+            Err(tc_error::TCError::bad_request(
+                "a container index cannot be null",
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn route_leaf<'a, Txn: OpExecutor>(
     state: &'a State<Txn>,
     path: &[PathSegment],
 ) -> Option<Box<dyn Handler<'a, State<Txn>> + 'a>> {
+    // Either operand may be a Value or a structural State, including a tuple.
+    if let (State::Map(_) | State::Tuple(_) | State::Scalar(Scalar::Value(_)), [method]) =
+        (state, path)
+    {
+        match method.as_str() {
+            "eq" => return Some(Box::new(Equal(state))),
+            "ne" => return Some(Box::new(NotEqual(state))),
+            _ => {}
+        }
+    }
+
     match state {
-        State::Map(_) | State::Tuple(_) | State::Scalar(Scalar::Value(Value::Tuple(_)))
-            if path.is_empty() =>
-        {
-            Some(Box::new(ReadValue(|| Cow::Borrowed(state))))
+        State::Map(_) | State::Tuple(_) | State::Scalar(Scalar::Value(Value::Tuple(_))) => {
+            if path.is_empty() {
+                return Some(Box::new(ReadValue(|| Cow::Borrowed(state))));
+            }
+
+            let [method] = path else { return None };
+            // Exact map operations take precedence over ordinary data keys.
+            // Keyed GET still reads every key. Storage members already delegated in descend.
+            let handler: Box<dyn Handler<'a, State<Txn>>> = match (state, method.as_str()) {
+                (_, "len") => Box::new(Length(state)),
+                (_, "reduce" | "fold") => Box::new(Fold(state)),
+                (State::Map(members), name) => {
+                    let member = members.get(name)?;
+                    Box::new(ReadValue(move || Cow::Borrowed(member)))
+                }
+                (_, "slice") => Box::new(Slice(state)),
+                (_, "head") => Box::new(Head(state)),
+                (_, "tail") => Box::new(Tail(state)),
+                (_, "concat") => Box::new(Concat(state)),
+                (State::Scalar(Scalar::Value(value)), _) => return value.route(path),
+                _ => return None,
+            };
+
+            Some(handler)
         }
         State::Collection(collection) => collection.route(path),
         State::Chain(chain) => chain.route(path),
@@ -357,18 +427,6 @@ fn route_leaf<'a, Txn: OpExecutor>(
             _ => value.route(path),
         },
         State::Scalar(_) => None,
-        State::Map(members) => {
-            if let [name] = path {
-                if let Some(member) = members.get(name.as_str()) {
-                    if observes_member(member, &[]) {
-                        return Some(Box::new(ReadValue(move || Cow::Borrowed(member))));
-                    }
-                }
-            }
-
-            MapRoute(state).handler(path)
-        }
-        State::Tuple(_) => TupleRoute(state).handler(path),
     }
 }
 
@@ -377,12 +435,6 @@ impl<Txn: OpExecutor> Route<State<Txn>> for State<Txn> {
         let (state, remaining) = descend(self, path);
         route_leaf(state, remaining)
     }
-}
-
-macro_rules! route_handler {
-    ($handler:ident, $subject:expr) => {
-        Some(Box::new($handler($subject)) as Box<dyn Handler<'_, State<Txn>>>)
-    };
 }
 
 struct ReadValue<F>(F);
@@ -538,37 +590,8 @@ where
     }
 }
 
-struct TupleRoute<'a, Txn: tc_collection::StorageContext>(&'a State<Txn>);
-struct MapRoute<'a, Txn: tc_collection::StorageContext>(&'a State<Txn>);
-
-impl<'a, Txn: OpExecutor> MapRoute<'a, Txn> {
-    fn handler(self, path: &[PathSegment]) -> Option<Box<dyn Handler<'a, State<Txn>> + 'a>> {
-        let [method] = path else { return None };
-        match method.as_str() {
-            "len" => route_handler!(Length, self.0),
-            "reduce" | "fold" => route_handler!(Fold, self.0),
-            _ => None,
-        }
-    }
-}
-
-impl<'a, Txn: OpExecutor> TupleRoute<'a, Txn> {
-    fn handler(self, path: &[PathSegment]) -> Option<Box<dyn Handler<'a, State<Txn>> + 'a>> {
-        let [method] = path else { return None };
-        match method.as_str() {
-            "len" => route_handler!(Length, self.0),
-            "reduce" | "fold" => route_handler!(Fold, self.0),
-            "slice" => route_handler!(Slice, self.0),
-            "head" => route_handler!(Head, self.0),
-            "tail" => route_handler!(Tail, self.0),
-            "concat" => route_handler!(Concat, self.0),
-            _ => None,
-        }
-    }
-}
-
 macro_rules! native_handler {
-    ($handler:ident, $execute:ident) => {
+    ($handler:ident, $execute:ident $(, $arg:expr)?) => {
         struct $handler<'a, Txn: OpExecutor>(&'a State<Txn>);
 
         impl<'a, Txn: OpExecutor> Handler<'a, State<Txn>> for $handler<'a, Txn> {
@@ -577,7 +600,7 @@ macro_rules! native_handler {
                 'txn: 'a,
             {
                 Some(Box::new(move |txn, params| {
-                    Box::pin($execute(self.0, txn, params))
+                    Box::pin($execute(self.0, txn, params $(, $arg)?))
                 }))
             }
         }
@@ -589,6 +612,8 @@ native_handler!(Head, head);
 native_handler!(Tail, tail);
 native_handler!(Slice, slice);
 native_handler!(Concat, concat);
+native_handler!(Equal, compare, true);
+native_handler!(NotEqual, compare, false);
 native_handler!(Fold, fold);
 
 async fn length<Txn: OpExecutor>(
@@ -599,6 +624,7 @@ async fn length<Txn: OpExecutor>(
     let expected = params.remove("expected");
     let len = match subject {
         State::Tuple(items) => items.len(),
+        State::Scalar(Scalar::Value(Value::Tuple(items))) => items.len(),
         State::Map(items) if expected.is_none() => items.len(),
         _ => {
             return Err(tc_error::TCError::bad_request(
@@ -608,7 +634,13 @@ async fn length<Txn: OpExecutor>(
     };
 
     if let Some(expected) = expected {
-        let expected = tuple_index(number(&expected, "expected")?)?;
+        let expected = UIntType::U64
+            .try_cast(number(&expected, "expected")?)
+            .map_err(tc_error::TCError::bad_request)?;
+
+        let expected =
+            usize::try_from(u64::from(expected)).map_err(tc_error::TCError::bad_request)?;
+
         if len != expected {
             return Err(tc_error::TCError::bad_request(format!(
                 "expected tuple length {expected}, got {len}"
@@ -624,7 +656,7 @@ async fn head<Txn: OpExecutor>(
     _: &Txn,
     _: Map<State<Txn>>,
 ) -> tc_error::TCResult<State<Txn>> {
-    items(Cow::Borrowed(subject), "head")?
+    tuple_items(Cow::Borrowed(subject))?
         .next()
         .ok_or_else(|| tc_error::TCError::bad_request("cannot take head of empty tuple"))
 }
@@ -634,9 +666,7 @@ async fn tail<Txn: OpExecutor>(
     _: &Txn,
     _: Map<State<Txn>>,
 ) -> tc_error::TCResult<State<Txn>> {
-    Ok(State::Tuple(
-        items(Cow::Borrowed(subject), "tail")?.skip(1).collect(),
-    ))
+    tuple_slice(subject, 1, i64::MAX)
 }
 
 async fn slice<Txn: OpExecutor>(
@@ -644,37 +674,46 @@ async fn slice<Txn: OpExecutor>(
     _: &Txn,
     mut params: Map<State<Txn>>,
 ) -> tc_error::TCResult<State<Txn>> {
-    let items = items(Cow::Borrowed(subject), "slice")?;
-    let len = items.len() as i64;
-    let mut start = i64::from(
+    let start = i64::from(
         IntType::I64
             .try_cast(number(&take(&mut params, "start")?, "start")?)
             .map_err(tc_error::TCError::bad_request)?,
     );
 
-    let mut stop = i64::from(
+    let stop = i64::from(
         IntType::I64
             .try_cast(number(&take(&mut params, "stop")?, "stop")?)
             .map_err(tc_error::TCError::bad_request)?,
     );
 
-    if start < 0 {
-        start += len;
-    }
+    tuple_slice(subject, start, stop)
+}
 
-    if stop < 0 {
-        stop += len;
-    }
+fn tuple_slice<Txn: OpExecutor>(
+    subject: &State<Txn>,
+    start: i64,
+    stop: i64,
+) -> tc_error::TCResult<State<Txn>> {
+    let bounds = |len: usize| {
+        let offset = |i: i64| {
+            if i < 0 {
+                len.saturating_sub(i.unsigned_abs().try_into().unwrap_or(usize::MAX))
+            } else {
+                len.min(usize::try_from(i).unwrap_or(usize::MAX))
+            }
+        };
 
-    start = start.clamp(0, len);
-    stop = stop.clamp(start, len);
-    Ok(State::Tuple(
-        items
-            .into_iter()
-            .skip(start as usize)
-            .take((stop - start) as usize)
-            .collect(),
-    ))
+        let start = offset(start);
+        start..offset(stop).max(start)
+    };
+
+    match subject {
+        State::Tuple(items) => Ok(State::Tuple(items[bounds(items.len())].to_vec())),
+        State::Scalar(Scalar::Value(Value::Tuple(items))) => Ok(State::from(Value::Tuple(
+            items[bounds(items.len())].to_vec(),
+        ))),
+        _ => Err(tc_error::TCError::bad_request("expected a tuple")),
+    }
 }
 
 async fn concat<Txn: OpExecutor>(
@@ -683,9 +722,78 @@ async fn concat<Txn: OpExecutor>(
     mut params: Map<State<Txn>>,
 ) -> tc_error::TCResult<State<Txn>> {
     let right = take(&mut params, "r")?;
-    let mut left = items(Cow::Borrowed(subject), "concat")?.collect::<Vec<_>>();
-    left.extend(items(Cow::Owned(right), "concat")?);
-    Ok(State::Tuple(left))
+    match (subject, right) {
+        (
+            State::Scalar(Scalar::Value(Value::Tuple(left))),
+            State::Scalar(Scalar::Value(Value::Tuple(right))),
+        ) => Ok(State::from(Value::Tuple(
+            left.iter().cloned().chain(right).collect(),
+        ))),
+        (left, right) => {
+            let left = tuple_items(Cow::Borrowed(left))?;
+            let right = tuple_items(Cow::Owned(right))?;
+            Ok(State::Tuple(left.chain(right).collect()))
+        }
+    }
+}
+
+async fn compare<Txn: OpExecutor>(
+    subject: &State<Txn>,
+    _: &Txn,
+    mut params: Map<State<Txn>>,
+    equal: bool,
+) -> tc_error::TCResult<State<Txn>> {
+    let right = take(&mut params, "r")?;
+    Ok(State::from(Value::from(
+        equal_states(subject, &right)? == equal,
+    )))
+}
+
+// Maps iterate in key order. Compare borrowed children directly, including
+// embedded Value tuples, without converting either operand.
+fn equal_states<Txn: OpExecutor>(a: &State<Txn>, b: &State<Txn>) -> tc_error::TCResult<bool> {
+    match (a, b) {
+        (State::Map(a), State::Map(b)) => equal_items(a.iter(), b.iter(), |(ka, va), (kb, vb)| {
+            Ok(ka == kb && equal_states(va, vb)?)
+        }),
+        (State::Map(_), State::Tuple(_)) | (State::Tuple(_), State::Map(_)) => Ok(false),
+        (State::Tuple(a), State::Tuple(b)) => equal_items(a.iter(), b.iter(), equal_states),
+        (State::Scalar(Scalar::Value(v)), state) | (state, State::Scalar(Scalar::Value(v))) => {
+            equal_value(state, v)
+        }
+        _ => Err(tc_error::TCError::bad_request(
+            "expected literal container elements",
+        )),
+    }
+}
+
+fn equal_value<Txn: OpExecutor>(state: &State<Txn>, v: &Value) -> tc_error::TCResult<bool> {
+    match (state, v) {
+        (State::Scalar(Scalar::Value(a)), b) => Ok(a == b),
+        (State::Tuple(a), Value::Tuple(b)) => equal_items(a.iter(), b.iter(), equal_value),
+        (State::Tuple(_) | State::Map(_), _) => Ok(false),
+        _ => Err(tc_error::TCError::bad_request(
+            "expected literal container elements",
+        )),
+    }
+}
+
+fn equal_items<A, B>(
+    a: impl ExactSizeIterator<Item = A>,
+    b: impl ExactSizeIterator<Item = B>,
+    equal: impl Fn(A, B) -> tc_error::TCResult<bool>,
+) -> tc_error::TCResult<bool> {
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+
+    for (a, b) in a.zip(b) {
+        if !equal(a, b)? {
+            return Ok(false);
+        }
+    }
+
+    Ok(true)
 }
 
 struct StringConcat<'a>(&'a str);
@@ -812,17 +920,17 @@ fn string<Txn: tc_collection::StorageContext>(state: &State<Txn>) -> Option<&str
     <&str>::opt_cast_from(<&Value>::opt_cast_from(state)?)
 }
 
-fn tuple_index(index: number_general::Number) -> tc_error::TCResult<usize> {
-    let index = UIntType::U64
+fn tuple_item<T: Clone>(items: &[T], index: number_general::Number) -> tc_error::TCResult<T> {
+    let index = IntType::I64
         .try_cast(index)
         .map_err(tc_error::TCError::bad_request)?;
 
-    usize::try_from(u64::from(index)).map_err(tc_error::TCError::bad_request)
-}
+    let index = isize::try_from(i64::from(index)).map_err(tc_error::TCError::bad_request)?;
+    let start = if index < 0 { items.len() } else { 0 };
 
-fn tuple_item<T: Clone>(items: &[T], index: number_general::Number) -> tc_error::TCResult<T> {
-    items
-        .get(tuple_index(index)?)
+    start
+        .checked_add_signed(index)
+        .and_then(|i| items.get(i))
         .cloned()
         .ok_or_else(|| tc_error::TCError::bad_request("tuple index out of bounds"))
 }

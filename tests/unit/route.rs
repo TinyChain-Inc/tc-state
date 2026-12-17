@@ -1,10 +1,10 @@
-use pathlink::{Link, PathLabel, path_label};
+use pathlink::{path_label, Link, PathLabel};
 use safecast::TryCastFrom;
 use tc_ir::{Map, OpDef, Public, Route, Scalar};
 use tc_value::Value;
 
-use crate::{ClassDef, ClassInstance, Gateway, Object, OpExecutor, State, state::tests::TestTxn};
 use super::route_scalar;
+use crate::{state::tests::TestTxn, ClassDef, ClassInstance, Gateway, Object, OpExecutor, State};
 
 impl Gateway for TestTxn {
     fn check_write(&self) -> tc_error::TCResult<()> {
@@ -363,26 +363,82 @@ async fn native_values_own_their_operations() {
     let error = template.post(&txn, &render_path, params).await.unwrap_err();
     assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
 
-    let tuple = State::Tuple(vec![
-        State::from(1_u64),
-        State::from(2_u64),
-        State::from(3_u64),
-    ]);
-
-    let mut params = Map::new();
-    params.insert("start".parse().unwrap(), State::from(1_u64));
-    params.insert("stop".parse().unwrap(), State::from(3_u64));
+    let values = vec![Value::from(1_u64), Value::from(2_u64), Value::from(3_u64)];
+    let tuple = State::Tuple(values.iter().cloned().map(State::from).collect());
     let slice_path = ["slice".parse().unwrap()];
-    let handler = tuple.route(&slice_path).expect("tuple handler");
-    let slice = handler.post().expect("POST handler")(&txn, params)
+
+    let embedded = State::from(Value::Tuple(vec![Value::Tuple(values.clone())]));
+    let nested = State::Tuple(vec![tuple.clone()]);
+    let map = |value| State::Map(Map::from_iter([("eq".parse().unwrap(), value)]));
+    let first = map(embedded.clone());
+    let second = map(nested.clone());
+    for (left, right, equal) in [
+        (&embedded, &nested, true),
+        (&nested, &embedded, true),
+        (&first, &second, true),
+        (&number, &tuple, false),
+        (&tuple, &number, false),
+        (&null, &first, false),
+        (&first, &null, false),
+        (&tuple, &nested, false),
+    ] {
+        for (method, expected) in [("eq", equal), ("ne", !equal)] {
+            let params = Map::from_iter([("r".parse().unwrap(), right.clone())]);
+            let result = left
+                .post(&txn, &[method.parse().unwrap()], params)
+                .await
+                .unwrap();
+
+            assert_eq!(Value::opt_cast_from(result), Some(Value::from(expected)));
+        }
+    }
+
+    let params = Map::from_iter([("r".parse().unwrap(), State::Map(Map::new()))]);
+    let error = tuple
+        .post(&txn, &["concat".parse().unwrap()], params)
         .await
-        .expect("slice");
+        .unwrap_err();
 
-    assert!(matches!(&slice, State::Tuple(items) if items.len() == 2));
+    assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
 
-    {
+    let tagged = State::from(Value::Tuple(values));
+    for tuple in [&tuple, &tagged] {
+        let whole = tuple.get(&txn, &[], Scalar::default()).await.unwrap();
+        let tail = tuple
+            .post(&txn, &["tail".parse().unwrap()], Map::new())
+            .await
+            .unwrap();
+
+        let bounds = Map::from_iter([
+            ("start".parse().unwrap(), State::from(1_u64)),
+            ("stop".parse().unwrap(), State::from(3_u64)),
+        ]);
+
+        let slice = tuple.post(&txn, &slice_path, bounds).await.unwrap();
+        let params = Map::from_iter([("r".parse().unwrap(), tagged.clone())]);
+        let joined = tuple
+            .post(&txn, &["concat".parse().unwrap()], params)
+            .await
+            .unwrap();
+
+        for result in [whole, tail, slice, joined] {
+            assert_eq!(
+                matches!(result, State::Tuple(_)),
+                matches!(tuple, State::Tuple(_))
+            );
+        }
+
+        let len = tuple
+            .post(&txn, &["len".parse().unwrap()], Map::new())
+            .await
+            .unwrap();
+
+        assert_eq!(Value::opt_cast_from(len), Some(Value::from(3_u64)));
+
         for invalid in [
-            number_general::Number::from(-1i64),
+            number_general::Number::from(-4i64),
+            i64::MIN.into(),
+            3u64.into(),
             0.5.into(),
             f64::NAN.into(),
             f64::INFINITY.into(),
@@ -396,17 +452,19 @@ async fn native_values_own_their_operations() {
             assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
         }
 
-        for valid in [
-            number_general::Number::from(1u64),
-            1f64.into(),
-            [1., 0.].into(),
+        for (valid, expected) in [
+            (number_general::Number::from(1u64), 2u64),
+            (1f64.into(), 2),
+            ([1., 0.].into(), 2),
+            ((-1i64).into(), 3),
+            ((-3i64).into(), 1),
         ] {
             let result = tuple
                 .get(&txn, &[], Scalar::from(Value::Number(valid)))
                 .await
                 .unwrap();
 
-            assert_eq!(Value::opt_cast_from(result), Some(Value::from(2u64)));
+            assert_eq!(Value::opt_cast_from(result), Some(Value::from(expected)));
         }
     }
 
@@ -458,7 +516,7 @@ async fn native_values_own_their_operations() {
     assert!(matches!(result, State::Tuple(items) if items.len() == 2));
 
     let map = State::Map(
-        [("get".parse().unwrap(), State::from(42_u64))]
+        [("len".parse().unwrap(), State::from(42_u64))]
             .into_iter()
             .collect(),
     );
@@ -471,13 +529,17 @@ async fn native_values_own_their_operations() {
 
     for (subject, path) in [(&map, vec![]), (&root, vec!["nested".parse().unwrap()])] {
         let answer = subject
-            .get(&txn, &path, Scalar::from(Value::from("get")))
+            .get(&txn, &path, Scalar::from(Value::from("len")))
             .await
             .unwrap();
 
         assert_eq!(Value::opt_cast_from(answer), Some(Value::from(42_u64)));
         let whole = subject.get(&txn, &path, Scalar::default()).await.unwrap();
-        assert!(matches!(whole, State::Map(items) if items.contains_key("get")));
+        assert!(matches!(whole, State::Map(items) if items.contains_key("len")));
+        let mut operation = path;
+        operation.push("len".parse().unwrap());
+        let len = subject.post(&txn, &operation, Map::new()).await.unwrap();
+        assert_eq!(Value::opt_cast_from(len), Some(Value::from(1_u64)));
     }
 }
 
@@ -492,7 +554,7 @@ async fn terminal_tensor_members_delegate_keys_and_return_read_only_views() {
     let tensor = crate::state::tests::dense_tensor(&txn, &[2], &[1.0, 2.0]).await;
 
     let members = Map::from_iter([(
-        "data".parse().unwrap(),
+        "len".parse().unwrap(),
         State::from(Collection::Tensor(tensor)),
     )]);
 
@@ -502,29 +564,28 @@ async fn terminal_tensor_members_delegate_keys_and_return_read_only_views() {
         members.clone(),
     );
 
-    let member_path = ["data".parse().unwrap()];
+    let member_path = ["len".parse().unwrap()];
     let key = Scalar::Tuple(vec![Scalar::from(1_u64)]);
     for subject in [State::Map(members), State::from(Object::Instance(instance))] {
         let point = subject.get(&txn, &member_path, key.clone()).await.unwrap();
         assert_eq!(Value::opt_cast_from(point), Some(Value::from(2.0_f32)));
 
+        let excess_axes = Scalar::Tuple(vec![Scalar::from(0_u64); 2]);
         let error = subject
-            .get(&txn, &member_path, Scalar::Tuple(Vec::new()))
+            .get(&txn, &member_path, excess_axes)
             .await
             .unwrap_err();
 
         assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
 
-        let view = subject
-            .get(&txn, &member_path, Scalar::default())
-            .await
-            .unwrap();
+        for key in [Scalar::default(), Scalar::Tuple(Vec::new())] {
+            let view = subject.get(&txn, &member_path, key).await.unwrap();
+            let State::Collection(Collection::Tensor(view)) = view else {
+                panic!("expected a Tensor view");
+            };
 
-        let State::Collection(Collection::Tensor(view)) = view else {
-            panic!("expected a Tensor view");
-        };
-
-        assert!(view.write_value(&txn, &[1], 0.0_f32.into()).await.is_err());
+            assert!(view.write_value(&txn, &[1], 0.0_f32.into()).await.is_err());
+        }
     }
 }
 
@@ -582,15 +643,6 @@ async fn number_routes_use_checked_operations() {
     let zero = Map::from_iter([("r".parse().unwrap(), State::from(0_u64))]);
     let error = subject
         .post(&txn, &["div".parse().unwrap()], zero)
-        .await
-        .unwrap_err();
-
-    assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
-
-    let subject = State::from(Value::Tuple(vec![Value::from(5_u64)]));
-    let params = Map::from_iter([("r".parse().unwrap(), State::Tuple(vec![State::from(5_u64)]))]);
-    let error = subject
-        .post(&txn, &["eq".parse().unwrap()], params)
         .await
         .unwrap_err();
 

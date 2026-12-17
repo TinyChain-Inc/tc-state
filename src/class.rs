@@ -1,8 +1,11 @@
 //! User-defined Class and instance semantics.
 
-use std::borrow::Borrow;
-use std::collections::{BTreeMap, HashSet};
-use std::fmt;
+use std::{
+    borrow::Borrow,
+    collections::{BTreeMap, HashSet},
+    fmt,
+    sync::Arc,
+};
 
 use async_hash::{Digest as AsyncDigest, Hash as AsyncHash, Output};
 use destream::{
@@ -44,7 +47,8 @@ pub struct ClassDef {
     identity: Link,
     digest: [u8; 32],
     extends: Link,
-    prototype: Map<Scalar>,
+    // Instances retain their definition independently without copying every method.
+    prototype: Arc<Map<Scalar>>,
 }
 
 impl ClassDef {
@@ -58,7 +62,7 @@ impl ClassDef {
             identity,
             digest,
             extends,
-            prototype,
+            prototype: Arc::new(prototype),
         }
     }
 
@@ -114,7 +118,7 @@ impl ClassDef {
             ),
             (
                 "prototype".parse().expect("Class field"),
-                Scalar::Map(self.prototype.clone()),
+                Scalar::Map(self.prototype().clone()),
             ),
         ]))
     }
@@ -153,7 +157,7 @@ impl<D: AsyncDigest> AsyncHash<D> for &ClassDef {
         digest.update(AsyncHash::<D>::hash(&self.identity));
         digest.update(hash_definition::<D>(
             &self.extends,
-            AsyncHash::<D>::hash(&self.prototype),
+            AsyncHash::<D>::hash(self.prototype()),
         ));
 
         digest.finalize()
@@ -268,7 +272,11 @@ impl ClassDef {
 
 impl<'en> en::IntoStream<'en> for ClassDef {
     fn into_stream<E: en::Encoder<'en>>(self, encoder: E) -> Result<E::Ok, E::Error> {
-        let definition = en::MapStream::from(stream::iter([(self.extends, self.prototype)]));
+        let definition = en::MapStream::from(stream::iter([(
+            self.extends,
+            Arc::unwrap_or_clone(self.prototype),
+        )]));
+
         (self.identity, definition).into_stream(encoder)
     }
 }

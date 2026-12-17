@@ -1,17 +1,21 @@
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use pathlink::{path_label, Link, PathLabel};
 use safecast::TryCastFrom;
 use tc_error::{TCError, TCResult};
 use tc_ir::{
-    Cond, ForEach, Id, Map, OpDef, OpRef, Public, Scalar, Subject, TCRef, Transaction, TxnId,
+    After, Cond, ForEach, Id, Map, OpDef, OpRef, Public, Scalar, Subject, TCRef, Transaction, TxnId,
 };
 use tc_value::Value;
 
 use super::{resolve_ref, resolve_scalar, Target};
-use crate::state::tests::{TempRoot, TestTxn};
-use crate::{Gateway, OpExecutor, State};
+use crate::{
+    state::tests::{TempRoot, TestTxn},
+    Gateway, OpExecutor, State,
+};
 
 type SubjectLog = Vec<Option<Arc<State<MockTxn>>>>;
 
@@ -48,23 +52,8 @@ impl Transaction for MockTxn {
 impl tc_collection::StorageContext for MockTxn {
     type File = tc_collection::PersistentFile;
 
-    fn context(
-        &self,
-    ) -> impl std::future::Future<Output = TCResult<freqfs::DirLock<tc_collection::PersistentFile>>> + Send
-    {
-        self.storage.context()
-    }
-
-    fn subcontext(&self, name: impl Into<String>) -> Self {
-        let mut txn = self.clone();
-        txn.storage = txn.storage.subcontext(name);
-        txn
-    }
-
-    fn subcontext_unique(&self) -> Self {
-        let mut txn = self.clone();
-        txn.storage = txn.storage.subcontext_unique();
-        txn
+    async fn create_dir(&self) -> TCResult<freqfs::DirLock<Self::File>> {
+        self.storage.create_dir().await
     }
 }
 
@@ -121,7 +110,7 @@ async fn fold_item_cannot_replace_an_accumulator_binding() {
     let collision = Scalar::Map(Map::from_iter([(item.clone(), Scalar::default())]));
     txn.callback_value = collision.clone();
     let op = OpDef::Post(vec![("result".parse().unwrap(), Scalar::default())]);
-    let subject = State::Tuple(vec![State::from(1_u64), State::from(2_u64)]);
+    let subject = State::from(Value::Tuple(vec![1_u64.into(), 2_u64.into()]));
     for (value, expected_calls) in [(collision, 0), (Scalar::Map(Map::new()), 1)] {
         let params = Map::from_iter([
             (
@@ -150,6 +139,14 @@ async fn preserves_outbound_transaction_and_concrete_subject() {
 
     let (_root, txn) = MockTxn::new();
     let target = Link::from(MATH);
+    let missing = TCRef::After(Box::new(After::new(
+        TCRef::Id("$missing".parse().unwrap()).into(),
+        Scalar::default(),
+    )));
+
+    let err = resolve_ref(missing, &txn, None).await.err().unwrap();
+    assert_eq!(err.code(), tc_error::ErrorKind::NotFound);
+
     let get = TCRef::Op(OpRef::Get((
         Subject::Link(target.clone()),
         Scalar::default(),
@@ -265,7 +262,7 @@ async fn read_only_resolution_rejects_effects_but_allows_calculation_and_literal
     .unwrap();
 
     let tree = crate::Collection::<MockTxn>::create(
-        txn.subcontext_unique().context().await.unwrap(),
+        txn.create_dir().await.unwrap(),
         tc_collection::collection::CollectionSchema::BTree(schema),
     )
     .await
@@ -281,7 +278,7 @@ async fn read_only_resolution_rejects_effects_but_allows_calculation_and_literal
     let error = subject
         .put(
             &txn,
-            &["insert".parse().unwrap()],
+            &[],
             Scalar::Tuple(Vec::new()),
             State::Tuple(vec![State::from(2_u64)]),
         )
@@ -313,8 +310,8 @@ async fn read_only_resolution_rejects_effects_but_allows_calculation_and_literal
     ))));
 
     for target in [
-        "$self/insert".parse().unwrap(),
-        "$tree/insert".parse().unwrap(),
+        "$self".parse().unwrap(),
+        "$tree".parse().unwrap(),
         Subject::Link(TREE.into()),
         Subject::Link(Link::new(
             "https://example.com".parse().unwrap(),
@@ -335,10 +332,7 @@ async fn read_only_resolution_rejects_effects_but_allows_calculation_and_literal
 
     for receiver in [pathlink::label("self"), pathlink::label("tree")] {
         let put = OpRef::Put((
-            Subject::Ref(
-                tc_ir::IdRef::new(receiver.into()),
-                pathlink::PathBuf::new().append(pathlink::label("insert")),
-            ),
+            Subject::Ref(tc_ir::IdRef::new(receiver.into()), pathlink::PathBuf::new()),
             Scalar::default(),
             Scalar::Tuple(vec![Scalar::from(2u64)]),
         ));
@@ -405,19 +399,18 @@ async fn read_only_resolution_rejects_effects_but_allows_calculation_and_literal
     )
     .unwrap();
 
-    let literal = OpRef::Put((
-        Subject::Link(
-            tc_collection::TensorType
-                .path()
-                .to_string()
-                .parse()
-                .unwrap(),
-        ),
-        Scalar::from(Value::from(schema)),
-        Scalar::Tuple(vec![Scalar::from(3u64), Scalar::from(4u64)]),
+    let constructor = OpRef::Get((
+        Subject::Link(tc_collection::TensorType.path().into()),
+        Scalar::Tuple(vec![
+            Scalar::from(Value::from(schema)),
+            Scalar::Tuple(vec![Scalar::from(3u64), Scalar::from(4u64)]),
+        ]),
     ));
 
-    let result = resolve_ref(TCRef::Op(literal), &txn, None).await.unwrap();
+    let result = resolve_ref(TCRef::Op(constructor), &txn, None)
+        .await
+        .unwrap();
+
     let State::Collection(crate::Collection::Tensor(tensor)) = result else {
         panic!("literal must construct a fresh Tensor");
     };

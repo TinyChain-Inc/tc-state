@@ -20,11 +20,9 @@ mod temp_root;
 pub(crate) struct TestTxn {
     id: TxnId,
     root: freqfs::DirLock<PersistentFile>,
-    path: Vec<String>,
-    next: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub(crate) classes: std::collections::BTreeMap<pathlink::Link, Arc<ClassDef>>,
     // Last: release this transaction's directory handle before its cleanup owner.
-    _temp: Arc<TempRoot>,
+    temp: Arc<TempRoot>,
 }
 
 impl TestTxn {
@@ -44,10 +42,8 @@ impl TestTxn {
         let txn = Self {
             id: TxnId::from_parts(NetworkTime::from_nanos(1), 1),
             root,
-            path: Vec::new(),
-            next: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             classes: Default::default(),
-            _temp: Arc::clone(&temp),
+            temp: Arc::clone(&temp),
         };
 
         (temp, txn)
@@ -63,39 +59,8 @@ impl Transaction for TestTxn {
 impl tc_collection::StorageContext for TestTxn {
     type File = PersistentFile;
 
-    fn context(
-        &self,
-    ) -> impl std::future::Future<Output = tc_error::TCResult<freqfs::DirLock<PersistentFile>>> + Send
-    {
-        let root = self.root.clone();
-        let mut path = vec![self.id.to_string()];
-        path.extend(self.path.clone());
-        async move {
-            let mut current = root;
-            for name in path {
-                let next = {
-                    let mut dir = current.write().await;
-                    dir.get_or_create_dir(name)
-                        .map_err(tc_error::TCError::internal)?
-                };
-
-                current = next;
-            }
-
-            Ok(current)
-        }
-    }
-
-    fn subcontext(&self, name: impl Into<String>) -> Self {
-        let mut txn = self.clone();
-        txn.path.push(name.into());
-        txn
-    }
-
-    fn subcontext_unique(&self) -> Self {
-        self.subcontext(format!("literal-{}", {
-            self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        }))
+    async fn create_dir(&self) -> tc_error::TCResult<freqfs::DirLock<Self::File>> {
+        Ok(self.root.write().await.create_dir_unique()?.1)
     }
 }
 
@@ -501,7 +466,7 @@ async fn tensor_round_trip() {
 
     // Cancel after the first collection is decoded and the next tuple stalls.
     let (_pending_root, pending_txn) = TestTxn::new();
-    let before = Arc::strong_count(&pending_txn.next);
+    let before = Arc::strong_count(&pending_txn.temp);
     let owner = Arc::new(());
     let observer = Arc::downgrade(&owner);
     let (ready, waiting) = tokio::sync::oneshot::channel();
@@ -534,7 +499,8 @@ async fn tensor_round_trip() {
     assert!(observer.upgrade().is_some());
     drop(decoding);
     assert!(observer.upgrade().is_none());
-    assert_eq!(Arc::strong_count(&pending_txn.next), before);
+
+    assert_eq!(Arc::strong_count(&pending_txn.temp), before);
 }
 
 #[tokio::test]
@@ -551,7 +517,7 @@ async fn tensor_view_streams_across_storage_blocks() {
     .unwrap();
 
     let collection = Collection::<TestTxn>::create(
-        txn.subcontext_unique().context().await.unwrap(),
+        txn.create_dir().await.unwrap(),
         CollectionSchema::Tensor(schema),
     )
     .await

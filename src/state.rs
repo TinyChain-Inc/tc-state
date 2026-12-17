@@ -355,12 +355,6 @@ impl<Txn: tc_collection::StorageContext + 'static> tc_collection::CollectionStat
         })
     }
 
-    fn into_map(self) -> tc_error::TCResult<Map<Self>> {
-        Map::try_cast_from(self, |_| {
-            tc_error::TCError::bad_request("expected map state")
-        })
-    }
-
     fn into_tensor(self) -> tc_error::TCResult<Tensor<Txn>> {
         Tensor::try_cast_from(self, |_| {
             tc_error::TCError::bad_request("expected tensor state")
@@ -392,28 +386,44 @@ impl<Txn: tc_collection::StorageContext> From<u64> for State<Txn> {
     }
 }
 
-pub(super) type Items<'a, Txn> = Box<dyn ExactSizeIterator<Item = State<Txn>> + Send + 'a>;
+type Items<'a, Txn> = Box<dyn ExactSizeIterator<Item = State<Txn>> + Send + 'a>;
 
 pub(super) fn items<'a, Txn: tc_collection::StorageContext>(
     state: Cow<'a, State<Txn>>,
     operation: &str,
 ) -> tc_error::TCResult<Items<'a, Txn>> {
     let iter: Items<'a, Txn> = match state {
-        Cow::Borrowed(State::Tuple(items)) => Box::new(items.iter().cloned()),
         Cow::Borrowed(State::Map(map)) => Box::new(
             map.keys()
                 .map(|id| State::from(Value::String(id.to_string()))),
         ),
-        Cow::Owned(State::Tuple(items)) => Box::new(items.into_iter()),
         Cow::Owned(State::Map(map)) => Box::new(
             map.into_iter()
                 .map(|(id, _)| State::from(Value::String(id.to_string()))),
         ),
-        _ => {
-            return Err(tc_error::TCError::bad_request(format!(
-                "expected tuple or map for {operation}"
-            )))
+        other => {
+            return tuple_items(other).map_err(|_| {
+                tc_error::TCError::bad_request(format!("expected tuple or map for {operation}"))
+            })
         }
+    };
+
+    Ok(iter)
+}
+
+pub(super) fn tuple_items<'a, Txn: tc_collection::StorageContext>(
+    state: Cow<'a, State<Txn>>,
+) -> tc_error::TCResult<Items<'a, Txn>> {
+    let iter: Items<'a, Txn> = match state {
+        Cow::Borrowed(State::Tuple(items)) => Box::new(items.iter().cloned()),
+        Cow::Borrowed(State::Scalar(Scalar::Value(Value::Tuple(items)))) => {
+            Box::new(items.iter().cloned().map(State::from))
+        }
+        Cow::Owned(State::Tuple(items)) => Box::new(items.into_iter()),
+        Cow::Owned(State::Scalar(Scalar::Value(Value::Tuple(items)))) => {
+            Box::new(items.into_iter().map(State::from))
+        }
+        _ => return Err(tc_error::TCError::bad_request("expected a tuple")),
     };
 
     Ok(iter)

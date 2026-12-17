@@ -19,7 +19,7 @@ recursive operations or destruction.
 Resolution and streaming projection retain their existing execution mechanisms.
 Encoding delegates each view variant directly to typed codec APIs, consuming
 map and tuple siblings lazily. Object fields use ordinary tagged maps and tuples.
-Collection leaves retain their native guards and streams until consumption or
+Collection leaves retain their transaction permits until completion, failure, or
 drop. Child contexts preserve tuple-index and map-key storage isolation; only
 collection leaves request storage from those contexts.
 Conversions into Value retain its checked tuple-depth contract.
@@ -39,11 +39,18 @@ Conversions into Value retain its checked tuple-depth contract.
 terminal view delegates to the collection view; no additional wire envelope is
 introduced. `BoundMethod` executes an existing `OpDef` with its native `$self`;
 maps recursively delegate member routes without discarding a Chain owner.
+The exact map paths `len`, `fold`, `reduce`, `eq`, and `ne` select operations ahead of
+ordinary data members. Keyed GET on the map can read any of those names.
+Chain and Collection members retain their own routes. A keyless GET reads the
+whole Map or Tuple. A computed index that resolves to null fails instead.
 
 Numeric handlers delegate arithmetic to `number-general`'s checked methods and
-return ordinary request errors on failure. Tuple indices and slice bounds use
-checked integral conversion; fractional, nonfinite, and out-of-range arguments
-are rejected. Valid negative slice bounds keep their existing meaning. Tagged
+return ordinary request errors on failure. Structural and embedded Value tuples
+share the same sequence operations. Slicing and `tail` preserve the tuple class.
+Concatenation returns a Value tuple only when both operands are Value tuples.
+Negative indices count from the end.
+Indices and slice bounds require checked integral conversion. Slices clamp
+to the sequence while out-of-range element reads fail. Tagged
 numeric decoding delegates to `tc-value`'s checked conversion contract.
 
 Value-only inspection and text conversion delegate to `tc-value`. Public `eq`
